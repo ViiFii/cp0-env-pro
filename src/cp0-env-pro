@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ENV-Pro Monitor v2.3.1 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
-- 100% CardputerZero Store compliant (zero maintainer scripts, zero /etc overrides)
-- Auto-detects BME688 (0x77 / 0x76) on BOTH Cap CC1101 Grove port AND side CardputerZero Grove port
-- Pixel-calibrated bottom Soft-Key bar aligned directly above physical keys [4], [5], [6], [7], [8]
-- Auto-enables ext_5v_out & grove_5v_out on startup and disables on exit
+ENV-Pro Monitor v2.5.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
+- Top header bar displays live Barometric Altitude ("ALT XXXm") right before "CAL XXXk"
+- 4 interactive views: Dash -> Temp -> Air -> Alt
+- Default Alarm threshold on startup: ALM = 40%, configurable via key [5] (5:Alm)
+- Real speaker alert via ALSA card 1 (ES8389-Audio: plughw:1,0) + auto DAC boost + sndio/aplay fallback
 """
 
 import atexit
@@ -46,26 +46,53 @@ EV_KEY = 1
 EVIOCGRAB = 0x40044590
 
 KEY_ESC = 1
+KEY_1 = 2
+KEY_2 = 3
+KEY_3 = 4
 KEY_4 = 5
 KEY_5 = 6
 KEY_6 = 7
 KEY_7 = 8
 KEY_8 = 9
+KEY_9 = 10
+KEY_0 = 11
+KEY_MINUS = 12
+KEY_EQUAL = 13
+KEY_BACKSPACE = 14
+KEY_TAB = 15
 KEY_Q = 16
 KEY_R = 19
+KEY_ENTER = 28
 KEY_A = 30
 KEY_G = 34
 KEY_L = 38
 KEY_C = 46
-KEY_TAB = 15
+KEY_KP_ENTER = 96
+KEY_UP = 103
 KEY_LEFT = 105
 KEY_RIGHT = 106
+KEY_DOWN = 108
+
+DIGIT_KEYS = {
+    KEY_1: "1", KEY_2: "2", KEY_3: "3", KEY_4: "4", KEY_5: "5",
+    KEY_6: "6", KEY_7: "7", KEY_8: "8", KEY_9: "9", KEY_0: "0",
+}
 
 LED_POWER_PATHS = [
     "/sys/class/leds/ext_5v_out/brightness",
     "/sys/class/leds/grove_5v_out/brightness",
 ]
 GROVE_FUN_PATH = "/sys/class/leds/grove_fun/brightness"
+
+ALARM_WAV_CANDIDATES = [
+    "/usr/share/APPLaunch/share/audio/launch-wizard-error.wav",
+    "/usr/share/APPLaunch/share/audio/Ding2.wav",
+    "/usr/share/APPLaunch/share/audio/launch-wizard-notification.wav",
+]
+CHIME_WAV_CANDIDATES = [
+    "/usr/share/APPLaunch/share/audio/launch-wizard-notification.wav",
+    "/usr/share/APPLaunch/share/audio/key_enter.wav",
+]
 
 
 def _write_sysfs(path: str, val: str) -> bool:
@@ -103,6 +130,18 @@ def set_side_grove_i2c_mode(mode_val: str = "1"):
     _write_sysfs(GROVE_FUN_PATH, mode_val)
 
 
+def init_audio_mixer():
+    try:
+        subprocess.run(
+            ["sh", "-c", "amixer -c 1 sset Speaker on >/dev/null 2>&1; amixer -c 1 sset DACL 220 >/dev/null 2>&1; amixer -c 1 sset DACR 220 >/dev/null 2>&1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+    except Exception:
+        pass
+
+
 def restore_launcher_on_exit(*_args):
     set_ext_5v(False)
     try:
@@ -122,15 +161,40 @@ def restore_launcher_on_exit(*_args):
         pass
 
 
-def play_alert_beep():
+def _pick_wav(candidates):
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def play_wav(candidates):
+    wav = _pick_wav(candidates)
+    if not wav:
+        return
+    cmd = (
+        f"aucat -i '{wav}' 2>/dev/null || "
+        f"pw-play '{wav}' 2>/dev/null || "
+        f"paplay '{wav}' 2>/dev/null || "
+        f"aplay -q -D plughw:1,0 '{wav}' 2>/dev/null || "
+        f"aplay -q '{wav}' 2>/dev/null || true"
+    )
     try:
         subprocess.Popen(
-            ["sh", "-c", "(speaker-test -t sine -f 880 -l 1 >/dev/null 2>&1 & PID=$!; sleep 0.16; kill -9 $PID >/dev/null 2>&1) || printf '\\a'"],
+            ["sh", "-c", cmd],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     except Exception:
         pass
+
+
+def play_alert_beep():
+    play_wav(ALARM_WAV_CANDIDATES)
+
+
+def play_chime_beep():
+    play_wav(CHIME_WAV_CANDIDATES)
 
 
 def calc_iaq(gas_res, hum, gas_baseline=150000.0, hum_baseline=40.0):
@@ -147,16 +211,16 @@ def calc_iaq(gas_res, hum, gas_baseline=150000.0, hum_baseline=40.0):
     return round(hum_score + gas_score, 1)
 
 
-def iaq_meta(score):
+def iaq_meta(score, threshold=40):
     if score is None:
         return "WARMING", (245, 158, 11)
+    if score < threshold:
+        return "POOR / VOC!", (239, 68, 68)
     if score >= 80:
         return "EXCELLENT", (16, 185, 129)
     if score >= 60:
         return "GOOD", (34, 197, 94)
-    if score >= 40:
-        return "MODERATE", (245, 158, 11)
-    return "POOR / VOC!", (239, 68, 68)
+    return "MODERATE", (245, 158, 11)
 
 
 class FramebufferDisplay:
@@ -252,7 +316,7 @@ def load_fonts():
         return (
             ImageFont.truetype(reg_path, 9),
             ImageFont.truetype(bold_path, 10),
-            ImageFont.truetype(bold_path, 19),
+            ImageFont.truetype(bold_path, 18),
             ImageFont.truetype(bold_path, 22),
         )
     d = ImageFont.load_default()
@@ -317,6 +381,7 @@ class EnvProNativeApp:
     BG = (11, 17, 26)
     HEADER = (15, 23, 42)
     CARD = (19, 28, 41)
+    MODAL_BG = (17, 26, 40)
     BORDER = (34, 48, 71)
     GRID = (30, 41, 59)
     TEXT = (241, 245, 249)
@@ -325,6 +390,7 @@ class EnvProNativeApp:
     AMBER = (251, 191, 36)
     GREEN = (16, 185, 129)
     RED = (239, 68, 68)
+    PURPLE = (167, 139, 250)
 
     def __init__(self):
         self.fb = FramebufferDisplay()
@@ -332,6 +398,11 @@ class EnvProNativeApp:
 
         self.view_mode = 0
         self.alarm_enabled = True
+        self.alarm_threshold = 40
+        self.editing_alarm = False
+        self.edit_alarm_val = 40
+        self.edit_digit_buf = ""
+
         self.logging_enabled = False
         self.last_alarm_ts = 0.0
         self.gas_baseline = 120000.0
@@ -350,7 +421,9 @@ class EnvProNativeApp:
 
         self.temp_hist = deque(maxlen=140)
         self.iaq_hist = deque(maxlen=140)
+        self.alt_hist = deque(maxlen=140)
 
+        init_audio_mixer()
         self.sensor, self.err = self.init_sensor()
 
     def _try_open_bme680(self, bus_num: int, addr: int):
@@ -420,12 +493,29 @@ class EnvProNativeApp:
         self.fb.blit(img)
 
     def step_view(self, delta=1):
-        self.view_mode = (self.view_mode + delta) % 3
-        self.status_msg = ["DASH", "TEMP", "AIR"][self.view_mode]
+        self.view_mode = (self.view_mode + delta) % 4
+        self.status_msg = ["DASH", "TEMP", "AIR", "ALT"][self.view_mode]
 
-    def toggle_alarm(self):
-        self.alarm_enabled = not self.alarm_enabled
-        self.status_msg = "ALM ON" if self.alarm_enabled else "MUTED"
+    def open_alarm_setup(self):
+        self.editing_alarm = True
+        self.edit_alarm_val = self.alarm_threshold
+        self.edit_digit_buf = ""
+        self.status_msg = "SET ALM %"
+
+    def confirm_alarm_setup(self):
+        self.alarm_threshold = max(5, min(95, int(self.edit_alarm_val)))
+        self.alarm_enabled = True
+        self.editing_alarm = False
+        self.edit_digit_buf = ""
+        self.last_alarm_ts = 0.0
+        self.status_msg = f"ALM <{self.alarm_threshold}%"
+        play_chime_beep()
+
+    def disable_alarm(self):
+        self.alarm_enabled = False
+        self.editing_alarm = False
+        self.edit_digit_buf = ""
+        self.status_msg = "ALM OFF"
 
     def toggle_log(self):
         self.logging_enabled = not self.logging_enabled
@@ -462,6 +552,7 @@ class EnvProNativeApp:
                 self.pres = self.sensor.data.pressure
                 self.alt = 44330.0 * (1.0 - (self.pres / 1013.25) ** (1.0 / 5.255))
                 self.temp_hist.append(self.temp)
+                self.alt_hist.append(self.alt)
                 self.heat_stable = self.sensor.data.heat_stable
 
                 if self.heat_stable:
@@ -471,10 +562,16 @@ class EnvProNativeApp:
                     self.iaq = calc_iaq(self.gas, self.hum, self.gas_baseline)
                     if self.iaq is not None:
                         self.iaq_hist.append(self.iaq)
-                    if self.alarm_enabled and self.iaq is not None and self.iaq < 40.0 and (now - self.last_alarm_ts >= 10.0):
+                    if (
+                        self.alarm_enabled
+                        and not self.editing_alarm
+                        and self.iaq is not None
+                        and self.iaq < float(self.alarm_threshold)
+                        and (now - self.last_alarm_ts >= 5.0)
+                    ):
                         self.last_alarm_ts = now
                         play_alert_beep()
-                        self.status_msg = "VOC ALERT!"
+                        self.status_msg = f"ALERT <{self.alarm_threshold}%"
                 else:
                     self.gas = None
                     self.iaq = None
@@ -491,8 +588,8 @@ class EnvProNativeApp:
             self.err = f"Sensor read error:\n{e}"
             self.sensor = None
 
-    def draw_card(self, d: ImageDraw.ImageDraw, x1, y1, x2, y2, outline=None):
-        d.rounded_rectangle([x1, y1, x2, y2], radius=5, fill=self.CARD, outline=outline or self.BORDER, width=1)
+    def draw_card(self, d: ImageDraw.ImageDraw, x1, y1, x2, y2, outline=None, fill=None):
+        d.rounded_rectangle([x1, y1, x2, y2], radius=5, fill=fill or self.CARD, outline=outline or self.BORDER, width=1)
 
     def draw_line_chart(self, d: ImageDraw.ImageDraw, x1, y1, x2, y2, values, color, fixed_min=None, fixed_max=None):
         pts = list(values)
@@ -519,25 +616,34 @@ class EnvProNativeApp:
         W, H = SIZE
         d.rectangle([0, 150, W, H], fill=self.HEADER)
 
-        view_lbl = ["4:Dash", "4:Temp", "4:Air"][self.view_mode]
-        alm_lbl = "5:Alm" if self.alarm_enabled else "5:Mute"
-        log_lbl = "6:Rec" if self.logging_enabled else "6:Log"
-        cal_lbl = "7:5V!" if self.err else "7:Cal"
-        esc_lbl = "ESC"
+        if self.editing_alarm:
+            keys = [
+                ("4:-5%", (30, 41, 59), self.CYAN, self.CYAN),
+                ("5:OK!", (6, 78, 59), self.GREEN, self.TEXT),
+                ("6:+5%", (30, 41, 59), self.CYAN, self.CYAN),
+                ("7:Off", (69, 39, 10), self.AMBER, self.AMBER),
+                ("ESC", (55, 20, 26), self.RED, (254, 202, 202)),
+            ]
+        else:
+            view_lbl = ["4:Dash", "4:Temp", "4:Air", "4:Alt"][self.view_mode]
+            alm_lbl = f"5:Alm{self.alarm_threshold}" if self.alarm_enabled else "5:Off"
+            log_lbl = "6:Rec" if self.logging_enabled else "6:Log"
+            cal_lbl = "7:5V!" if self.err else "7:Cal"
+            esc_lbl = "ESC"
 
-        keys = [
-            (view_lbl, (14, 48, 72), self.CYAN, self.CYAN),
-            (alm_lbl, (6, 78, 59) if self.alarm_enabled else (30, 41, 59),
-             self.GREEN if self.alarm_enabled else self.BORDER,
-             self.TEXT if self.alarm_enabled else self.MUTED),
-            (log_lbl, (127, 29, 29) if self.logging_enabled else (30, 41, 59),
-             self.RED if self.logging_enabled else self.BORDER,
-             (254, 202, 202) if self.logging_enabled else self.MUTED),
-            (cal_lbl, (69, 39, 10) if self.err else (30, 41, 59),
-             self.AMBER if self.err else self.BORDER,
-             self.AMBER if self.err else self.TEXT),
-            (esc_lbl, (55, 20, 26), self.RED, (254, 202, 202)),
-        ]
+            keys = [
+                (view_lbl, (14, 48, 72), self.CYAN, self.CYAN),
+                (alm_lbl, (6, 78, 59) if self.alarm_enabled else (30, 41, 59),
+                 self.GREEN if self.alarm_enabled else self.BORDER,
+                 self.TEXT if self.alarm_enabled else self.MUTED),
+                (log_lbl, (127, 29, 29) if self.logging_enabled else (30, 41, 59),
+                 self.RED if self.logging_enabled else self.BORDER,
+                 (254, 202, 202) if self.logging_enabled else self.MUTED),
+                (cal_lbl, (69, 39, 10) if self.err else (30, 41, 59),
+                 self.AMBER if self.err else self.BORDER,
+                 self.AMBER if self.err else self.TEXT),
+                (esc_lbl, (55, 20, 26), self.RED, (254, 202, 202)),
+            ]
 
         x = 28
         w_pill = 54
@@ -549,6 +655,25 @@ class EnvProNativeApp:
             d.text((tx, 155), label, fill=tx_c, font=self.f_sm)
             x += w_pill + 4
 
+    def draw_alarm_modal(self, d: ImageDraw.ImageDraw):
+        W, H = SIZE
+        mx1, my1, mx2, my2 = 34, 30, W - 34, 142
+        self.draw_card(d, mx1, my1, mx2, my2, outline=self.GREEN, fill=self.MODAL_BG)
+        d.text((mx1 + 12, my1 + 8), "ALARM THRESHOLD (IAQ)", fill=self.CYAN, font=self.f_md)
+
+        val_str = f"< {self.edit_alarm_val}%"
+        bbox = d.textbbox((0, 0), val_str, font=self.f_xl)
+        vw = bbox[2] - bbox[0]
+        d.text(((W - vw) // 2, my1 + 28), val_str, fill=self.AMBER, font=self.f_xl)
+
+        bx1, by1, bx2, by2 = mx1 + 18, my1 + 60, mx2 - 18, my1 + 68
+        d.rectangle([bx1, by1, bx2, by2], fill=self.GRID)
+        fw = int((bx2 - bx1) * max(5, min(95, self.edit_alarm_val)) / 100.0)
+        d.rectangle([bx1, by1, bx1 + fw, by2], fill=self.GREEN)
+
+        d.text((mx1 + 14, my1 + 76), "[4/-] -5%   [6/+] +5%   [7] Mute", fill=self.TEXT, font=self.f_sm)
+        d.text((mx1 + 24, my1 + 91), "Press [5] or [ENTER] to activate", fill=self.GREEN, font=self.f_sm)
+
     def render(self):
         W, H = SIZE
         img = Image.new("RGB", SIZE, self.BG)
@@ -557,13 +682,30 @@ class EnvProNativeApp:
         d.rectangle([0, 0, W, 21], fill=self.HEADER)
         d.text((8, 4), "ENV PRO", fill=self.CYAN, font=self.f_md)
 
-        for i in range(3):
-            cx = 76 + i * 11
+        for i in range(4):
+            cx = 72 + i * 10
             col = self.CYAN if i == self.view_mode else (51, 65, 85)
-            d.ellipse([cx, 7, cx + 6, 13], fill=col)
+            d.ellipse([cx, 7, cx + 5, 12], fill=col)
 
-        d.text((W - 8, 5), self.status_msg, anchor="ra", fill=self.MUTED, font=self.f_sm)
+        cal_tag = f"CAL {int(self.gas_baseline / 1000)}k"
+        alt_tag = f"ALT {int(round(self.alt))}m" if self.alt is not None else "ALT ---m"
+
+        cal_bbox = d.textbbox((0, 0), cal_tag, font=self.f_sm)
+        cal_w = cal_bbox[2] - cal_bbox[0]
+        cal_x = W - 8 - cal_w
+        d.text((cal_x, 5), cal_tag, fill=self.GREEN, font=self.f_sm)
+
+        alt_bbox = d.textbbox((0, 0), alt_tag, font=self.f_sm)
+        alt_w = alt_bbox[2] - alt_bbox[0]
+        alt_x = cal_x - 8 - alt_w
+        d.text((alt_x, 5), alt_tag, fill=self.PURPLE, font=self.f_sm)
+
         self.draw_softkeys(d)
+
+        if self.editing_alarm:
+            self.draw_alarm_modal(d)
+            self.fb.blit(img)
+            return
 
         if self.err:
             self.draw_card(d, 8, 26, W - 8, 145, outline=self.RED)
@@ -581,35 +723,46 @@ class EnvProNativeApp:
             return
 
         if self.view_mode == 0:
-            self.draw_card(d, 6, 25, 157, 85)
-            d.text((14, 29), "TEMP", fill=self.MUTED, font=self.f_sm)
-            d.text((13, 44), f"{self.temp:.1f}°", fill=self.AMBER, font=self.f_lg)
-            self.draw_line_chart(d, 86, 33, 150, 77, self.temp_hist, self.AMBER)
+            self.draw_card(d, 6, 25, 157, 84)
+            d.text((13, 28), "TEMP", fill=self.MUTED, font=self.f_sm)
+            d.text((12, 43), f"{self.temp:.1f}°", fill=self.AMBER, font=self.f_lg)
+            self.draw_line_chart(d, 86, 32, 150, 77, self.temp_hist, self.AMBER)
 
-            self.draw_card(d, 163, 25, 314, 85)
-            d.text((171, 29), "HUMIDITY", fill=self.MUTED, font=self.f_sm)
-            d.text((170, 44), f"{self.hum:.1f}%", fill=self.CYAN, font=self.f_lg)
-            d.text((248, 35), f"{self.pres:.0f} hPa", fill=self.TEXT, font=self.f_sm)
-            d.text((248, 53), f"{self.alt:.0f} m", fill=self.MUTED, font=self.f_sm)
+            self.draw_card(d, 163, 25, 314, 84)
+            d.text((170, 28), "HUMIDITY", fill=self.MUTED, font=self.f_sm)
+            d.text((169, 43), f"{self.hum:.1f}%", fill=self.CYAN, font=self.f_lg)
+            hx1, hy1, hx2, hy2 = 246, 48, 306, 56
+            d.rectangle([hx1, hy1, hx2, hy2], fill=self.GRID)
+            hw = int((hx2 - hx1) * max(0.0, min(100.0, self.hum)) / 100.0)
+            if hw > 0:
+                d.rectangle([hx1, hy1, hx1 + hw, hy2], fill=self.CYAN)
+            d.text((246, 61), f"Dew ~{self.temp - ((100.0 - self.hum) / 5.0):.1f}°", fill=self.MUTED, font=self.f_sm)
 
-            lbl, col = iaq_meta(self.iaq)
-            self.draw_card(d, 6, 89, 314, 146, outline=col if (self.iaq is not None and self.iaq < 40) else self.BORDER)
-            d.text((14, 93), "AIR QUALITY", fill=self.MUTED, font=self.f_sm)
-
-            if self.heat_stable and self.iaq is not None and self.gas is not None:
-                d.text((14, 106), f"{self.iaq:.0f}%", fill=col, font=self.f_xl)
-                d.text((76, 105), lbl, fill=col, font=self.f_md)
-                d.text((76, 120), f"Gas: {self.gas/1000.0:.1f} kΩ", fill=self.MUTED, font=self.f_sm)
-
-                bx1, by1, bx2, by2 = 14, 136, 174, 141
+            lbl, col = iaq_meta(self.iaq, self.alarm_threshold)
+            is_alerting = self.alarm_enabled and self.iaq is not None and self.iaq < float(self.alarm_threshold)
+            self.draw_card(d, 6, 88, 157, 146, outline=self.RED if is_alerting else self.BORDER)
+            d.text((13, 91), "AIR QUALITY", fill=self.MUTED, font=self.f_sm)
+            if self.heat_stable and self.iaq is not None:
+                d.text((12, 104), f"{self.iaq:.0f}%", fill=col, font=self.f_lg)
+                d.text((70, 102), lbl.split()[0], fill=col, font=self.f_md)
+                d.text((70, 116), f"Gas {self.gas/1000.0:.0f}kΩ" if self.gas else "", fill=self.TEXT, font=self.f_sm)
+                bx1, by1, bx2, by2 = 13, 134, 150, 140
                 d.rectangle([bx1, by1, bx2, by2], fill=self.GRID)
                 fw = int((bx2 - bx1) * max(0.0, min(100.0, self.iaq)) / 100.0)
                 if fw > 0:
                     d.rectangle([bx1, by1, bx1 + fw, by2], fill=col)
-
-                self.draw_line_chart(d, 186, 97, 306, 139, self.iaq_hist, col, 0.0, 100.0)
+                tx = bx1 + int((bx2 - bx1) * self.alarm_threshold / 100.0)
+                d.line([(tx, by1 - 2), (tx, by2 + 2)], fill=self.TEXT, width=1)
             else:
-                d.text((14, 113), "Warming gas heater (320°C)...", fill=self.AMBER, font=self.f_md)
+                d.text((13, 110), "Warming 320°C...", fill=self.AMBER, font=self.f_md)
+
+            self.draw_card(d, 163, 88, 314, 146)
+            d.text((170, 91), "PRESSURE / ALT", fill=self.MUTED, font=self.f_sm)
+            d.text((169, 105), f"{self.pres:.0f}", fill=self.PURPLE, font=self.f_lg)
+            d.text((228, 106), "hPa", fill=self.TEXT, font=self.f_sm)
+            d.text((228, 120), f"{self.alt:.1f} m", fill=self.CYAN, font=self.f_sm)
+            if self.iaq_hist:
+                self.draw_line_chart(d, 272, 95, 308, 139, self.iaq_hist, col, 0.0, 100.0)
 
         elif self.view_mode == 1:
             self.draw_card(d, 6, 25, 314, 146)
@@ -623,7 +776,7 @@ class EnvProNativeApp:
             self.draw_line_chart(d, 14, 51, 306, 135, self.temp_hist, self.AMBER)
 
         elif self.view_mode == 2:
-            lbl, col = iaq_meta(self.iaq)
+            lbl, col = iaq_meta(self.iaq, self.alarm_threshold)
             self.draw_card(d, 6, 25, 314, 146)
             if self.iaq_hist:
                 g_txt = f"Gas: {self.gas/1000.0:.1f} kΩ" if self.gas else ""
@@ -631,13 +784,60 @@ class EnvProNativeApp:
                 d.text((216, 32), g_txt, fill=self.TEXT, font=self.f_sm)
                 for gy in (51, 93, 135):
                     d.line([(14, gy), (306, gy)], fill=self.GRID, width=1)
+                ty = int(135 - (self.alarm_threshold / 100.0) * (135 - 51))
+                for dx in range(14, 306, 8):
+                    d.line([(dx, ty), (min(306, dx + 4), ty)], fill=self.RED, width=1)
                 d.text((16, 53), "100%", fill=self.MUTED, font=self.f_sm)
                 d.text((16, 123), "0%", fill=self.MUTED, font=self.f_sm)
                 self.draw_line_chart(d, 14, 51, 306, 135, self.iaq_hist, col, 0.0, 100.0)
             else:
                 d.text((54, 76), "Waiting for gas heater warmup...", fill=self.AMBER, font=self.f_md)
 
+        elif self.view_mode == 3:
+            self.draw_card(d, 6, 25, 314, 146)
+            pts = list(self.alt_hist)
+            lo = min(pts) if pts else self.alt
+            hi = max(pts) if pts else self.alt
+            d.text((14, 30), f"ALT: {self.alt:.1f} m ({self.pres:.1f} hPa)", fill=self.PURPLE, font=self.f_md)
+            d.text((204, 32), f"Min {lo:.0f}m / Max {hi:.0f}m", fill=self.MUTED, font=self.f_sm)
+            for gy in (51, 93, 135):
+                d.line([(14, gy), (306, gy)], fill=self.GRID, width=1)
+            self.draw_line_chart(d, 14, 51, 306, 135, self.alt_hist, self.PURPLE)
+
         self.fb.blit(img)
+
+    def handle_alarm_edit_key(self, code):
+        if code in (KEY_5, KEY_ENTER, KEY_KP_ENTER):
+            self.confirm_alarm_setup()
+            return True
+        if code in (KEY_ESC, KEY_8, KEY_Q):
+            self.editing_alarm = False
+            self.edit_digit_buf = ""
+            self.status_msg = f"ALM {self.alarm_threshold}%" if self.alarm_enabled else "ALM OFF"
+            return True
+        if code == KEY_7:
+            self.disable_alarm()
+            return True
+        if code in (KEY_4, KEY_LEFT, KEY_DOWN, KEY_MINUS):
+            self.edit_digit_buf = ""
+            self.edit_alarm_val = max(5, self.edit_alarm_val - 5)
+            return True
+        if code in (KEY_6, KEY_RIGHT, KEY_UP, KEY_EQUAL):
+            self.edit_digit_buf = ""
+            self.edit_alarm_val = min(95, self.edit_alarm_val + 5)
+            return True
+        if code == KEY_BACKSPACE:
+            self.edit_digit_buf = self.edit_digit_buf[:-1]
+            if self.edit_digit_buf:
+                self.edit_alarm_val = max(5, min(95, int(self.edit_digit_buf)))
+            return True
+        if code in DIGIT_KEYS and code not in (KEY_4, KEY_5, KEY_6, KEY_7, KEY_8):
+            self.edit_digit_buf = (self.edit_digit_buf + DIGIT_KEYS[code])[-2:]
+            val = int(self.edit_digit_buf)
+            if val >= 5:
+                self.edit_alarm_val = min(95, val)
+            return True
+        return False
 
     def run(self):
         fds = open_keyboards()
@@ -667,6 +867,11 @@ class EnvProNativeApp:
                     for off in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
                         _sec, _usec, ev_type, code, val = INPUT_EVENT.unpack_from(data, off)
                         if ev_type == EV_KEY and val == 1:
+                            if self.editing_alarm:
+                                if self.handle_alarm_edit_key(code):
+                                    need_redraw = True
+                                continue
+
                             if code in (KEY_ESC, KEY_8, KEY_Q):
                                 running = False
                                 break
@@ -677,7 +882,7 @@ class EnvProNativeApp:
                                 self.step_view(-1)
                                 need_redraw = True
                             elif code in (KEY_5, KEY_A):
-                                self.toggle_alarm()
+                                self.open_alarm_setup()
                                 need_redraw = True
                             elif code in (KEY_6, KEY_L):
                                 self.toggle_log()
