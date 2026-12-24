@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ENV Pro
+Comment=BME688 Air Quality & Weather Monitor
+Exec=/usr/bin/python3 /usr/bin/cp0-env-pro
+Icon=share/images/cp0-env-pro.png
+Terminal=false
+Categories=Utility;

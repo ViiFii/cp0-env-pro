@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ENV-Pro Monitor v2.3.1 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
+- 100% CardputerZero Store compliant (zero maintainer scripts, zero /etc overrides)
+- Auto-detects BME688 (0x77 / 0x76) on BOTH Cap CC1101 Grove port AND side CardputerZero Grove port
+- Pixel-calibrated bottom Soft-Key bar aligned directly above physical keys [4], [5], [6], [7], [8]
+- Auto-enables ext_5v_out & grove_5v_out on startup and disables on exit
+"""
+
+import atexit
+from collections import deque
+import csv
+from datetime import datetime
+import fcntl
+import glob
+import os
+import re
+import selectors
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import bme680
+except ImportError:
+    bme680 = None
+
+try:
+    from smbus2 import SMBus
+except ImportError:
+    try:
+        from smbus import SMBus
+    except ImportError:
+        SMBus = None
+
+SIZE = (320, 170)
+FRAMEBUFFER = "/dev/fb_lcd" if os.path.exists("/dev/fb_lcd") else "/dev/fb0"
+KEYBOARD_PRIMARY = "/dev/input/by-path/platform-3f804000.i2c-event"
+INPUT_EVENT = struct.Struct("@llHHi")
+EV_KEY = 1
+EVIOCGRAB = 0x40044590
+
+KEY_ESC = 1
+KEY_4 = 5
+KEY_5 = 6
+KEY_6 = 7
+KEY_7 = 8
+KEY_8 = 9
+KEY_Q = 16
+KEY_R = 19
+KEY_A = 30
+KEY_G = 34
+KEY_L = 38
+KEY_C = 46
+KEY_TAB = 15
+KEY_LEFT = 105
+KEY_RIGHT = 106
+
+LED_POWER_PATHS = [
+    "/sys/class/leds/ext_5v_out/brightness",
+    "/sys/class/leds/grove_5v_out/brightness",
+]
+GROVE_FUN_PATH = "/sys/class/leds/grove_fun/brightness"
+
+
+def _write_sysfs(path: str, val: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "w") as f:
+            f.write(val)
+        return True
+    except PermissionError:
+        try:
+            subprocess.run(
+                ["sudo", "-n", "sh", "-c", f"echo {val} > {path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1,
+            )
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+def set_ext_5v(state: bool) -> bool:
+    val = "1" if state else "0"
+    changed = False
+    for p in LED_POWER_PATHS:
+        if _write_sysfs(p, val):
+            changed = True
+    return changed
+
+
+def set_side_grove_i2c_mode(mode_val: str = "1"):
+    _write_sysfs(GROVE_FUN_PATH, mode_val)
+
+
+def restore_launcher_on_exit(*_args):
+    set_ext_5v(False)
+    try:
+        if os.path.exists("/sys/class/graphics/fb0/blank"):
+            with open("/sys/class/graphics/fb0/blank", "w") as f:
+                f.write("0")
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["sh", "-c", "pkill -CONT -f APPLaunch 2>/dev/null || true; pkill -WINCH -f APPLaunch 2>/dev/null || true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+    except Exception:
+        pass
+
+
+def play_alert_beep():
+    try:
+        subprocess.Popen(
+            ["sh", "-c", "(speaker-test -t sine -f 880 -l 1 >/dev/null 2>&1 & PID=$!; sleep 0.16; kill -9 $PID >/dev/null 2>&1) || printf '\\a'"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def calc_iaq(gas_res, hum, gas_baseline=150000.0, hum_baseline=40.0):
+    if gas_res is None or gas_res <= 0:
+        return None
+    hum_offset = hum - hum_baseline
+    if hum_offset > 0:
+        hum_score = (100.0 - hum_baseline - hum_offset) / (100.0 - hum_baseline) * 25.0
+    else:
+        hum_score = (hum_baseline + hum_offset) / hum_baseline * 25.0
+    hum_score = max(0.0, min(25.0, hum_score))
+    gas_ratio = min(1.0, gas_res / gas_baseline)
+    gas_score = gas_ratio * 75.0
+    return round(hum_score + gas_score, 1)
+
+
+def iaq_meta(score):
+    if score is None:
+        return "WARMING", (245, 158, 11)
+    if score >= 80:
+        return "EXCELLENT", (16, 185, 129)
+    if score >= 60:
+        return "GOOD", (34, 197, 94)
+    if score >= 40:
+        return "MODERATE", (245, 158, 11)
+    return "POOR / VOC!", (239, 68, 68)
+
+
+class FramebufferDisplay:
+    def __init__(self, fb_path=FRAMEBUFFER):
+        self.fb_path = fb_path
+        self.bpp = 16
+        self.stride = 320 * 2
+        self._detect_fb_format()
+
+    def _detect_fb_format(self):
+        try:
+            sys_bpp = "/sys/class/graphics/fb0/bits_per_pixel"
+            sys_stride = "/sys/class/graphics/fb0/stride"
+            if os.path.exists(sys_bpp):
+                with open(sys_bpp) as f:
+                    self.bpp = int(f.read().strip())
+            if os.path.exists(sys_stride):
+                with open(sys_stride) as f:
+                    self.stride = int(f.read().strip())
+            else:
+                self.stride = 320 * (self.bpp // 8)
+            return
+        except Exception:
+            pass
+
+        try:
+            with open(self.fb_path, "rb") as fb:
+                vinfo = bytearray(160)
+                fcntl.ioctl(fb.fileno(), 0x4600, vinfo)
+                xres, yres, _, _, _, _, bpp = struct.unpack_from("<7I", vinfo, 0)
+                if bpp in (16, 24, 32):
+                    self.bpp = bpp
+                    self.stride = (xres or 320) * (bpp // 8)
+        except Exception:
+            self.bpp = 16
+            self.stride = 320 * 2
+
+    def blit(self, img: Image.Image):
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        raw = rgb.tobytes()
+
+        if self.bpp == 16:
+            out = bytearray(self.stride * h)
+            row_bytes = w * 3
+            for y in range(h):
+                src_off = y * row_bytes
+                dst_off = y * self.stride
+                for x in range(w):
+                    r = raw[src_off]
+                    g = raw[src_off + 1]
+                    b = raw[src_off + 2]
+                    val = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+                    out[dst_off] = val & 0xFF
+                    out[dst_off + 1] = (val >> 8) & 0xFF
+                    src_off += 3
+                    dst_off += 2
+            payload = out
+        elif self.bpp == 32:
+            rgba = img.convert("RGBA")
+            r, g, b, a = rgba.split()
+            bgra = Image.merge("RGBA", (b, g, r, a)).tobytes()
+            if self.stride == w * 4:
+                payload = bgra
+            else:
+                out = bytearray(self.stride * h)
+                for y in range(h):
+                    out[y * self.stride: y * self.stride + w * 4] = bgra[y * w * 4: (y + 1) * w * 4]
+                payload = out
+        else:
+            payload = raw
+
+        try:
+            with open(self.fb_path, "wb") as fb:
+                fb.write(payload)
+        except Exception:
+            pass
+
+
+def load_fonts():
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/APPLaunch/share/font/DejaVuSans.ttf",
+    ]
+    regular_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    bold_path = next((p for p in candidates if os.path.exists(p)), None)
+    reg_path = next((p for p in regular_candidates if os.path.exists(p)), bold_path)
+    if bold_path and reg_path:
+        return (
+            ImageFont.truetype(reg_path, 9),
+            ImageFont.truetype(bold_path, 10),
+            ImageFont.truetype(bold_path, 19),
+            ImageFont.truetype(bold_path, 22),
+        )
+    d = ImageFont.load_default()
+    return d, d, d, d
+
+
+def open_keyboards():
+    paths = []
+    if os.path.exists(KEYBOARD_PRIMARY):
+        paths.append(KEYBOARD_PRIMARY)
+    for p in sorted(glob.glob("/dev/input/event*")):
+        if os.path.realpath(p) not in [os.path.realpath(x) for x in paths]:
+            paths.append(p)
+    fds = []
+    for p in paths:
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(fd, EVIOCGRAB, 1)
+            except Exception:
+                pass
+            fds.append(fd)
+        except Exception:
+            pass
+    return fds
+
+
+def list_i2c_buses():
+    buses = []
+    for dev in glob.glob("/dev/i2c-*"):
+        m = re.search(r"i2c-(\d+)$", dev)
+        if m:
+            buses.append(int(m.group(1)))
+    buses = sorted(set(buses), key=lambda b: (0 if b == 1 else 1, b))
+    return buses or [1]
+
+
+def ensure_bme680_module():
+    global bme680, SMBus
+    if bme680 is not None:
+        return True
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "bme680", "smbus2", "--break-system-packages"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        import importlib
+        bme680 = importlib.import_module("bme680")
+        if SMBus is None:
+            try:
+                SMBus = importlib.import_module("smbus2").SMBus
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+class EnvProNativeApp:
+    BG = (11, 17, 26)
+    HEADER = (15, 23, 42)
+    CARD = (19, 28, 41)
+    BORDER = (34, 48, 71)
+    GRID = (30, 41, 59)
+    TEXT = (241, 245, 249)
+    MUTED = (124, 142, 166)
+    CYAN = (56, 189, 248)
+    AMBER = (251, 191, 36)
+    GREEN = (16, 185, 129)
+    RED = (239, 68, 68)
+
+    def __init__(self):
+        self.fb = FramebufferDisplay()
+        self.f_sm, self.f_md, self.f_lg, self.f_xl = load_fonts()
+
+        self.view_mode = 0
+        self.alarm_enabled = True
+        self.logging_enabled = False
+        self.last_alarm_ts = 0.0
+        self.gas_baseline = 120000.0
+        self.log_path = "/home/pi/env_pro_log.csv" if os.path.isdir("/home/pi") else os.path.expanduser("~/env_pro_log.csv")
+        self.status_msg = "SCANNING"
+        self.active_port_tag = ""
+
+        self.temp = None
+        self.hum = None
+        self.pres = None
+        self.alt = None
+        self.gas = None
+        self.iaq = None
+        self.heat_stable = False
+        self.err = None
+
+        self.temp_hist = deque(maxlen=140)
+        self.iaq_hist = deque(maxlen=140)
+
+        self.sensor, self.err = self.init_sensor()
+
+    def _try_open_bme680(self, bus_num: int, addr: int):
+        i2c_dev = SMBus(bus_num) if SMBus is not None else None
+        try:
+            s = bme680.BME680(addr, i2c_device=i2c_dev) if i2c_dev is not None else bme680.BME680(addr)
+            s.set_humidity_oversample(bme680.OS_2X)
+            s.set_pressure_oversample(bme680.OS_4X)
+            s.set_temperature_oversample(bme680.OS_8X)
+            s.set_filter(bme680.FILTER_SIZE_3)
+            s.set_gas_status(bme680.ENABLE_GAS_MEAS)
+            s.set_gas_heater_temperature(320)
+            s.set_gas_heater_duration(150)
+            s.select_gas_heater_profile(0)
+            return s
+        except Exception:
+            if i2c_dev is not None:
+                try:
+                    i2c_dev.close()
+                except Exception:
+                    pass
+            raise
+
+    def init_sensor(self):
+        if bme680 is None:
+            self.render_message("Installing bme680 driver...")
+            if not ensure_bme680_module():
+                return None, "Missing python3-bme680\npip install bme680"
+
+        set_ext_5v(True)
+        time.sleep(0.25)
+
+        mux_modes = [None]
+        if os.path.exists(GROVE_FUN_PATH):
+            mux_modes.extend(["1", "0"])
+
+        last_err = ""
+        scanned_buses = []
+        for mux in mux_modes:
+            if mux is not None:
+                set_side_grove_i2c_mode(mux)
+                time.sleep(0.2)
+            buses = list_i2c_buses()
+            scanned_buses = buses
+            for bus_num in buses:
+                for addr in (bme680.I2C_ADDR_SECONDARY, bme680.I2C_ADDR_PRIMARY):
+                    try:
+                        s = self._try_open_bme680(bus_num, addr)
+                        port_name = "CAP" if bus_num == 1 else "SIDE"
+                        self.active_port_tag = f"{port_name} i2c-{bus_num}"
+                        self.status_msg = self.active_port_tag
+                        return s, None
+                    except Exception as e:
+                        last_err = str(e)
+
+        bus_list_str = ",".join(str(b) for b in scanned_buses)
+        return None, f"BME688 not on i2c-[{bus_list_str}]\n{last_err}"
+
+    def render_message(self, msg: str):
+        W, H = SIZE
+        img = Image.new("RGB", SIZE, self.BG)
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W, 21], fill=self.HEADER)
+        d.text((8, 4), "ENV PRO", fill=self.CYAN, font=self.f_md)
+        self.draw_card(d, 8, 26, W - 8, 145)
+        d.text((64, 76), msg, fill=self.AMBER, font=self.f_md)
+        self.fb.blit(img)
+
+    def step_view(self, delta=1):
+        self.view_mode = (self.view_mode + delta) % 3
+        self.status_msg = ["DASH", "TEMP", "AIR"][self.view_mode]
+
+    def toggle_alarm(self):
+        self.alarm_enabled = not self.alarm_enabled
+        self.status_msg = "ALM ON" if self.alarm_enabled else "MUTED"
+
+    def toggle_log(self):
+        self.logging_enabled = not self.logging_enabled
+        if self.logging_enabled:
+            exists = os.path.exists(self.log_path)
+            with open(self.log_path, "a", newline="") as f:
+                w = csv.writer(f)
+                if not exists:
+                    w.writerow(["timestamp", "temp_c", "humidity_pct", "pressure_hpa", "alt_m", "gas_ohm", "iaq_pct"])
+            self.status_msg = "REC ON"
+        else:
+            self.status_msg = "REC OFF"
+
+    def calibrate(self):
+        if self.gas is not None:
+            self.gas_baseline = max(10000.0, float(self.gas))
+            self.status_msg = f"CAL {int(self.gas_baseline/1000)}k"
+
+    def reconnect(self):
+        self.sensor, self.err = self.init_sensor()
+        if not self.err and self.active_port_tag:
+            self.status_msg = self.active_port_tag
+        else:
+            self.status_msg = "5V RETRY"
+
+    def poll_sensor(self):
+        now = time.time()
+        if self.sensor is None:
+            return
+        try:
+            if self.sensor.get_sensor_data():
+                self.temp = self.sensor.data.temperature
+                self.hum = self.sensor.data.humidity
+                self.pres = self.sensor.data.pressure
+                self.alt = 44330.0 * (1.0 - (self.pres / 1013.25) ** (1.0 / 5.255))
+                self.temp_hist.append(self.temp)
+                self.heat_stable = self.sensor.data.heat_stable
+
+                if self.heat_stable:
+                    self.gas = self.sensor.data.gas_resistance
+                    if self.gas > self.gas_baseline:
+                        self.gas_baseline = self.gas
+                    self.iaq = calc_iaq(self.gas, self.hum, self.gas_baseline)
+                    if self.iaq is not None:
+                        self.iaq_hist.append(self.iaq)
+                    if self.alarm_enabled and self.iaq is not None and self.iaq < 40.0 and (now - self.last_alarm_ts >= 10.0):
+                        self.last_alarm_ts = now
+                        play_alert_beep()
+                        self.status_msg = "VOC ALERT!"
+                else:
+                    self.gas = None
+                    self.iaq = None
+
+                if self.logging_enabled:
+                    with open(self.log_path, "a", newline="") as f:
+                        csv.writer(f).writerow([
+                            datetime.now().isoformat(timespec="seconds"),
+                            f"{self.temp:.2f}", f"{self.hum:.2f}", f"{self.pres:.2f}",
+                            f"{self.alt:.1f}", f"{self.gas:.0f}" if self.gas else "",
+                            f"{self.iaq:.1f}" if self.iaq is not None else ""
+                        ])
+        except Exception as e:
+            self.err = f"Sensor read error:\n{e}"
+            self.sensor = None
+
+    def draw_card(self, d: ImageDraw.ImageDraw, x1, y1, x2, y2, outline=None):
+        d.rounded_rectangle([x1, y1, x2, y2], radius=5, fill=self.CARD, outline=outline or self.BORDER, width=1)
+
+    def draw_line_chart(self, d: ImageDraw.ImageDraw, x1, y1, x2, y2, values, color, fixed_min=None, fixed_max=None):
+        pts = list(values)
+        if len(pts) < 2:
+            return
+        w = x2 - x1
+        h = y2 - y1
+        lo = fixed_min if fixed_min is not None else min(pts)
+        hi = fixed_max if fixed_max is not None else max(pts)
+        if hi - lo < 1e-6:
+            lo -= 0.5
+            hi += 0.5
+        span = hi - lo
+        coords = []
+        n = len(pts)
+        for i, v in enumerate(pts):
+            px = x1 + (i / (n - 1)) * w
+            norm = max(0.0, min(1.0, (v - lo) / span))
+            py = y2 - norm * h
+            coords.append((px, py))
+        d.line(coords, fill=color, width=2, joint="curve")
+
+    def draw_softkeys(self, d: ImageDraw.ImageDraw):
+        W, H = SIZE
+        d.rectangle([0, 150, W, H], fill=self.HEADER)
+
+        view_lbl = ["4:Dash", "4:Temp", "4:Air"][self.view_mode]
+        alm_lbl = "5:Alm" if self.alarm_enabled else "5:Mute"
+        log_lbl = "6:Rec" if self.logging_enabled else "6:Log"
+        cal_lbl = "7:5V!" if self.err else "7:Cal"
+        esc_lbl = "ESC"
+
+        keys = [
+            (view_lbl, (14, 48, 72), self.CYAN, self.CYAN),
+            (alm_lbl, (6, 78, 59) if self.alarm_enabled else (30, 41, 59),
+             self.GREEN if self.alarm_enabled else self.BORDER,
+             self.TEXT if self.alarm_enabled else self.MUTED),
+            (log_lbl, (127, 29, 29) if self.logging_enabled else (30, 41, 59),
+             self.RED if self.logging_enabled else self.BORDER,
+             (254, 202, 202) if self.logging_enabled else self.MUTED),
+            (cal_lbl, (69, 39, 10) if self.err else (30, 41, 59),
+             self.AMBER if self.err else self.BORDER,
+             self.AMBER if self.err else self.TEXT),
+            (esc_lbl, (55, 20, 26), self.RED, (254, 202, 202)),
+        ]
+
+        x = 28
+        w_pill = 54
+        for label, bg_c, bd_c, tx_c in keys:
+            d.rounded_rectangle([x, 152, x + w_pill, 168], radius=3, fill=bg_c, outline=bd_c)
+            bbox = d.textbbox((0, 0), label, font=self.f_sm)
+            tw = bbox[2] - bbox[0]
+            tx = x + max(2, (w_pill - tw) // 2)
+            d.text((tx, 155), label, fill=tx_c, font=self.f_sm)
+            x += w_pill + 4
+
+    def render(self):
+        W, H = SIZE
+        img = Image.new("RGB", SIZE, self.BG)
+        d = ImageDraw.Draw(img)
+
+        d.rectangle([0, 0, W, 21], fill=self.HEADER)
+        d.text((8, 4), "ENV PRO", fill=self.CYAN, font=self.f_md)
+
+        for i in range(3):
+            cx = 76 + i * 11
+            col = self.CYAN if i == self.view_mode else (51, 65, 85)
+            d.ellipse([cx, 7, cx + 6, 13], fill=col)
+
+        d.text((W - 8, 5), self.status_msg, anchor="ra", fill=self.MUTED, font=self.f_sm)
+        self.draw_softkeys(d)
+
+        if self.err:
+            self.draw_card(d, 8, 26, W - 8, 145, outline=self.RED)
+            d.text((92, 42), "SENSOR NOT FOUND", fill=self.RED, font=self.f_md)
+            for idx, ln in enumerate(self.err.splitlines()[:2]):
+                d.text((22, 68 + idx * 14), ln[:46], fill=self.TEXT, font=self.f_sm)
+            d.text((64, 114), "Press [7] to enable 5V & rescan", fill=self.AMBER, font=self.f_sm)
+            self.fb.blit(img)
+            return
+
+        if self.temp is None:
+            self.draw_card(d, 8, 26, W - 8, 145)
+            d.text((68, 76), "Initializing BME688 sensor...", fill=self.AMBER, font=self.f_md)
+            self.fb.blit(img)
+            return
+
+        if self.view_mode == 0:
+            self.draw_card(d, 6, 25, 157, 85)
+            d.text((14, 29), "TEMP", fill=self.MUTED, font=self.f_sm)
+            d.text((13, 44), f"{self.temp:.1f}°", fill=self.AMBER, font=self.f_lg)
+            self.draw_line_chart(d, 86, 33, 150, 77, self.temp_hist, self.AMBER)
+
+            self.draw_card(d, 163, 25, 314, 85)
+            d.text((171, 29), "HUMIDITY", fill=self.MUTED, font=self.f_sm)
+            d.text((170, 44), f"{self.hum:.1f}%", fill=self.CYAN, font=self.f_lg)
+            d.text((248, 35), f"{self.pres:.0f} hPa", fill=self.TEXT, font=self.f_sm)
+            d.text((248, 53), f"{self.alt:.0f} m", fill=self.MUTED, font=self.f_sm)
+
+            lbl, col = iaq_meta(self.iaq)
+            self.draw_card(d, 6, 89, 314, 146, outline=col if (self.iaq is not None and self.iaq < 40) else self.BORDER)
+            d.text((14, 93), "AIR QUALITY", fill=self.MUTED, font=self.f_sm)
+
+            if self.heat_stable and self.iaq is not None and self.gas is not None:
+                d.text((14, 106), f"{self.iaq:.0f}%", fill=col, font=self.f_xl)
+                d.text((76, 105), lbl, fill=col, font=self.f_md)
+                d.text((76, 120), f"Gas: {self.gas/1000.0:.1f} kΩ", fill=self.MUTED, font=self.f_sm)
+
+                bx1, by1, bx2, by2 = 14, 136, 174, 141
+                d.rectangle([bx1, by1, bx2, by2], fill=self.GRID)
+                fw = int((bx2 - bx1) * max(0.0, min(100.0, self.iaq)) / 100.0)
+                if fw > 0:
+                    d.rectangle([bx1, by1, bx1 + fw, by2], fill=col)
+
+                self.draw_line_chart(d, 186, 97, 306, 139, self.iaq_hist, col, 0.0, 100.0)
+            else:
+                d.text((14, 113), "Warming gas heater (320°C)...", fill=self.AMBER, font=self.f_md)
+
+        elif self.view_mode == 1:
+            self.draw_card(d, 6, 25, 314, 146)
+            pts = list(self.temp_hist)
+            lo = min(pts) if pts else self.temp
+            hi = max(pts) if pts else self.temp
+            d.text((14, 30), f"TEMP: {self.temp:.2f} °C", fill=self.AMBER, font=self.f_md)
+            d.text((196, 32), f"Min {lo:.1f}° / Max {hi:.1f}°", fill=self.MUTED, font=self.f_sm)
+            for gy in (51, 93, 135):
+                d.line([(14, gy), (306, gy)], fill=self.GRID, width=1)
+            self.draw_line_chart(d, 14, 51, 306, 135, self.temp_hist, self.AMBER)
+
+        elif self.view_mode == 2:
+            lbl, col = iaq_meta(self.iaq)
+            self.draw_card(d, 6, 25, 314, 146)
+            if self.iaq_hist:
+                g_txt = f"Gas: {self.gas/1000.0:.1f} kΩ" if self.gas else ""
+                d.text((14, 30), f"AIR IAQ: {self.iaq:.0f}% ({lbl})", fill=col, font=self.f_md)
+                d.text((216, 32), g_txt, fill=self.TEXT, font=self.f_sm)
+                for gy in (51, 93, 135):
+                    d.line([(14, gy), (306, gy)], fill=self.GRID, width=1)
+                d.text((16, 53), "100%", fill=self.MUTED, font=self.f_sm)
+                d.text((16, 123), "0%", fill=self.MUTED, font=self.f_sm)
+                self.draw_line_chart(d, 14, 51, 306, 135, self.iaq_hist, col, 0.0, 100.0)
+            else:
+                d.text((54, 76), "Waiting for gas heater warmup...", fill=self.AMBER, font=self.f_md)
+
+        self.fb.blit(img)
+
+    def run(self):
+        fds = open_keyboards()
+        sel = selectors.DefaultSelector()
+        for fd in fds:
+            sel.register(fd, selectors.EVENT_READ)
+
+        last_poll = 0.0
+        running = True
+        try:
+            while running:
+                now = time.time()
+                if now - last_poll >= 1.5:
+                    last_poll = now
+                    self.poll_sensor()
+                    self.render()
+
+                events = sel.select(timeout=0.15)
+                need_redraw = False
+                for key, _ in events:
+                    try:
+                        data = os.read(key.fd, INPUT_EVENT.size * 16)
+                    except BlockingIOError:
+                        continue
+                    except Exception:
+                        continue
+                    for off in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
+                        _sec, _usec, ev_type, code, val = INPUT_EVENT.unpack_from(data, off)
+                        if ev_type == EV_KEY and val == 1:
+                            if code in (KEY_ESC, KEY_8, KEY_Q):
+                                running = False
+                                break
+                            elif code in (KEY_4, KEY_G, KEY_TAB, KEY_RIGHT):
+                                self.step_view(1)
+                                need_redraw = True
+                            elif code == KEY_LEFT:
+                                self.step_view(-1)
+                                need_redraw = True
+                            elif code in (KEY_5, KEY_A):
+                                self.toggle_alarm()
+                                need_redraw = True
+                            elif code in (KEY_6, KEY_L):
+                                self.toggle_log()
+                                need_redraw = True
+                            elif code in (KEY_7, KEY_C, KEY_R):
+                                if self.err:
+                                    self.reconnect()
+                                else:
+                                    self.calibrate()
+                                need_redraw = True
+                if running and need_redraw:
+                    self.render()
+        finally:
+            time.sleep(0.08)
+            for fd in fds:
+                try:
+                    os.read(fd, 4096)
+                except Exception:
+                    pass
+                try:
+                    fcntl.ioctl(fd, EVIOCGRAB, 0)
+                except Exception:
+                    pass
+                try:
+                    sel.unregister(fd)
+                    os.close(fd)
+                except Exception:
+                    pass
+
+
+def _sig_exit(_signum, _frame):
+    restore_launcher_on_exit()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    atexit.register(restore_launcher_on_exit)
+    signal.signal(signal.SIGTERM, _sig_exit)
+    signal.signal(signal.SIGHUP, _sig_exit)
+    try:
+        app = EnvProNativeApp()
+        app.run()
+    except Exception as exc:
+        with open("/tmp/cp0-env-pro-crash.log", "w") as f:
+            f.write(f"{datetime.now().isoformat()}: {exc}\n")
+    finally:
+        restore_launcher_on_exit()
