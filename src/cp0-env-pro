@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ENV-Pro Monitor v2.5.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
+ENV-Pro Monitor v2.6.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
 - Top header bar displays live Barometric Altitude ("ALT XXXm") right before "CAL XXXk"
-- 4 interactive views: Dash -> Temp -> Air -> Alt
+- 5 views: Dash -> Temp -> Air -> Alt -> Fcst (offline pressure-trend forecast)
 - Default Alarm threshold on startup: ALM = 40%, configurable via key [5] (5:Alm)
 - Real speaker alert via ALSA card 1 (ES8389-Audio: plughw:1,0) + auto DAC boost + sndio/aplay fallback
 """
@@ -14,6 +14,7 @@ import csv
 from datetime import datetime
 import fcntl
 import glob
+import json
 import os
 import re
 import selectors
@@ -22,8 +23,14 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 
 from PIL import Image, ImageDraw, ImageFont
+
+# Bundled driver: works offline (installed path, then source tree)
+_HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.append("/usr/lib/cp0-env-pro")
+sys.path.append(os.path.join(_HERE, "..", "vendor"))
 
 try:
     import bme680
@@ -104,13 +111,13 @@ def _write_sysfs(path: str, val: str) -> bool:
         return True
     except PermissionError:
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["sudo", "-n", "sh", "-c", f"echo {val} > {path}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=1,
             )
-            return True
+            return res.returncode == 0
         except Exception:
             return False
     except Exception:
@@ -197,6 +204,134 @@ def play_chime_beep():
     play_wav(CHIME_WAV_CANDIDATES)
 
 
+DATA_DIR = "/home/pi" if os.path.isdir("/home/pi") else os.path.expanduser("~")
+WX_HIST_PATH = os.path.join(DATA_DIR, ".env_pro_wx_hist.json")
+WX_CFG_PATH = os.path.join(DATA_DIR, ".env_pro_wx_cfg.json")
+WX_STEP_S = 300
+WX_KEEP_S = 6 * 3600
+VIEW_FCST = 4
+WX_NAMES = ["SUN", "PARTLY", "CLOUDY", "RAIN"]
+CITIES = [
+    ("Vilnius", 120), ("Kaunas", 50), ("Klaipeda", 10), ("Siauliai", 130),
+    ("Panevezys", 60), ("Riga", 10), ("Tallinn", 40), ("Helsinki", 20),
+    ("Stockholm", 30), ("Warsaw", 100), ("Minsk", 220), ("Berlin", 35),
+    ("London", 25), ("Alps", 1500),
+]
+KEY_KPMINUS, KEY_KPPLUS = 74, 78
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    """Atomic write, so a sudden power-off does not leave a broken file."""
+    try:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
+        return True
+    except OSError:
+        return False
+
+
+def prune_history(hist, now):
+    """Keep valid [ts, hPa, temp, hum] rows from the last 6 h (drops 'future' rows)."""
+    out = []
+    for r in hist if isinstance(hist, list) else []:
+        if (isinstance(r, list) and len(r) == 4
+                and all(isinstance(v, (int, float)) for v in r)
+                and 0 <= now - r[0] <= WX_KEEP_S):
+            out.append(r)
+    return sorted(out)
+
+
+def sea_level_pressure(pres, elev_m):
+    return pres / (1.0 - elev_m / 44330.0) ** 5.255
+
+
+def pressure_trend(hist, now, pres, temp):
+    """Return (dP per 3h, dT, span_s) or None if less than 10 min of data."""
+    old = [r for r in hist if now - r[0] >= 600]
+    if not old:
+        return None
+    ref = min(old, key=lambda r: abs((now - r[0]) - 10800))
+    span = now - ref[0]
+    dp = max(-10.0, min(10.0, (pres - ref[1]) * 10800.0 / span))
+    return dp, temp - ref[2], span
+
+
+def current_wx(slp, hum):
+    idx = 0 if slp >= 1022 else 1 if slp >= 1012 else 2 if slp >= 1000 else 3
+    if hum >= 70:
+        idx += 1
+    elif hum <= 35:
+        idx -= 1
+    return max(0, min(3, idx))
+
+
+def future_wx(idx, dp, dt):
+    if dp <= -3:
+        shift = 2
+    elif dp <= -1:
+        shift = 1
+    elif dp >= 3:
+        shift = -2
+    elif dp >= 1:
+        shift = -1
+    elif dp <= -0.5 and dt <= -1.5:
+        shift = 1
+    elif dp >= 0.5 and dt >= 1.5:
+        shift = -1
+    else:
+        shift = 0
+    return max(0, min(3, idx + shift))
+
+
+def wx_name(idx, temp):
+    return "SNOW" if idx == 3 and temp <= 0.5 else WX_NAMES[idx]
+
+
+def draw_weather_icon(d, kind, cx, cy):
+    """Vector icon, about 56x48 px, centred at (cx, cy)."""
+    sun, cloud, dark, blue, white = (251, 191, 36), (203, 213, 225), (100, 116, 139), (56, 189, 248), (241, 245, 249)
+
+    def draw_sun(x, y, r):
+        d.ellipse([x - r, y - r, x + r, y + r], fill=sun)
+        for ux, uy in ((1, 0), (-1, 0), (0, 1), (0, -1), (.7, .7), (-.7, .7), (.7, -.7), (-.7, -.7)):
+            d.line([(x + ux * (r + 3), y + uy * (r + 3)), (x + ux * (r + 8), y + uy * (r + 8))], fill=sun, width=2)
+
+    def draw_cloud(x, y, col):
+        d.ellipse([x - 25, y - 5, x - 3, y + 13], fill=col)
+        d.ellipse([x - 15, y - 17, x + 11, y + 11], fill=col)
+        d.ellipse([x + 1, y - 9, x + 25, y + 13], fill=col)
+        d.rectangle([x - 14, y + 2, x + 13, y + 13], fill=col)
+
+    if kind == "SUN":
+        draw_sun(cx, cy, 13)
+    elif kind == "PARTLY":
+        draw_sun(cx + 10, cy - 8, 9)
+        draw_cloud(cx - 4, cy + 6, cloud)
+    elif kind == "CLOUDY":
+        draw_cloud(cx, cy + 2, cloud)
+    elif kind == "RAIN":
+        draw_cloud(cx, cy - 5, dark)
+        for x in (-13, 0, 13):
+            d.line([(cx + x + 3, cy + 12), (cx + x - 2, cy + 22)], fill=blue, width=2)
+    else:  # SNOW
+        draw_cloud(cx, cy - 5, cloud)
+        for x in (-13, 0, 13):
+            px, py = cx + x, cy + 17
+            for ux, uy in ((4, 0), (2, 4), (-2, 4)):
+                d.line([(px - ux, py - uy), (px + ux, py + uy)], fill=white, width=1)
+
+
 def calc_iaq(gas_res, hum, gas_baseline=150000.0, hum_baseline=40.0):
     if gas_res is None or gas_res <= 0:
         return None
@@ -232,8 +367,9 @@ class FramebufferDisplay:
 
     def _detect_fb_format(self):
         try:
-            sys_bpp = "/sys/class/graphics/fb0/bits_per_pixel"
-            sys_stride = "/sys/class/graphics/fb0/stride"
+            node = os.path.basename(os.path.realpath(self.fb_path))
+            sys_bpp = f"/sys/class/graphics/{node}/bits_per_pixel"
+            sys_stride = f"/sys/class/graphics/{node}/stride"
             if os.path.exists(sys_bpp):
                 with open(sys_bpp) as f:
                     self.bpp = int(f.read().strip())
@@ -242,7 +378,8 @@ class FramebufferDisplay:
                     self.stride = int(f.read().strip())
             else:
                 self.stride = 320 * (self.bpp // 8)
-            return
+            if os.path.exists(sys_bpp):
+                return
         except Exception:
             pass
 
@@ -354,29 +491,6 @@ def list_i2c_buses():
     return buses or [1]
 
 
-def ensure_bme680_module():
-    global bme680, SMBus
-    if bme680 is not None:
-        return True
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "bme680", "smbus2", "--break-system-packages"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-        import importlib
-        bme680 = importlib.import_module("bme680")
-        if SMBus is None:
-            try:
-                SMBus = importlib.import_module("smbus2").SMBus
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
-
-
 class EnvProNativeApp:
     BG = (11, 17, 26)
     HEADER = (15, 23, 42)
@@ -406,7 +520,15 @@ class EnvProNativeApp:
         self.logging_enabled = False
         self.last_alarm_ts = 0.0
         self.gas_baseline = 120000.0
-        self.log_path = "/home/pi/env_pro_log.csv" if os.path.isdir("/home/pi") else os.path.expanduser("~/env_pro_log.csv")
+        self.log_path = os.path.join(DATA_DIR, "env_pro_log.csv")
+        self.wx_hist = prune_history(load_json(WX_HIST_PATH, []), time.time())
+        cfg = load_json(WX_CFG_PATH, {})
+        try:
+            self.city = str(cfg["city"])[:16]
+            self.elev = max(0, min(4999, int(cfg["elev"])))
+        except (KeyError, TypeError, ValueError):
+            self.city, self.elev = CITIES[0]
+        self.editing_city = False
         self.status_msg = "SCANNING"
         self.active_port_tag = ""
 
@@ -449,9 +571,7 @@ class EnvProNativeApp:
 
     def init_sensor(self):
         if bme680 is None:
-            self.render_message("Installing bme680 driver...")
-            if not ensure_bme680_module():
-                return None, "Missing python3-bme680\npip install bme680"
+            return None, "bme680 driver missing\nReinstall the .deb package"
 
         set_ext_5v(True)
         time.sleep(0.25)
@@ -493,8 +613,8 @@ class EnvProNativeApp:
         self.fb.blit(img)
 
     def step_view(self, delta=1):
-        self.view_mode = (self.view_mode + delta) % 4
-        self.status_msg = ["DASH", "TEMP", "AIR", "ALT"][self.view_mode]
+        self.view_mode = (self.view_mode + delta) % 5
+        self.status_msg = ["DASH", "TEMP", "AIR", "ALT", "FCST"][self.view_mode]
 
     def open_alarm_setup(self):
         self.editing_alarm = True
@@ -520,12 +640,15 @@ class EnvProNativeApp:
     def toggle_log(self):
         self.logging_enabled = not self.logging_enabled
         if self.logging_enabled:
-            exists = os.path.exists(self.log_path)
-            with open(self.log_path, "a", newline="") as f:
-                w = csv.writer(f)
-                if not exists:
-                    w.writerow(["timestamp", "temp_c", "humidity_pct", "pressure_hpa", "alt_m", "gas_ohm", "iaq_pct"])
-            self.status_msg = "REC ON"
+            try:
+                exists = os.path.exists(self.log_path)
+                with open(self.log_path, "a", newline="") as f:
+                    if not exists:
+                        csv.writer(f).writerow(["timestamp", "temp_c", "humidity_pct", "pressure_hpa", "alt_m", "gas_ohm", "iaq_pct"])
+                self.status_msg = "REC ON"
+            except OSError:
+                self.logging_enabled = False
+                self.status_msg = "LOG ERROR"
         else:
             self.status_msg = "REC OFF"
 
@@ -540,6 +663,107 @@ class EnvProNativeApp:
             self.status_msg = self.active_port_tag
         else:
             self.status_msg = "5V RETRY"
+
+    def write_log_row(self):
+        try:
+            with open(self.log_path, "a", newline="") as f:
+                csv.writer(f).writerow([
+                    datetime.now().isoformat(timespec="seconds"),
+                    f"{self.temp:.2f}", f"{self.hum:.2f}", f"{self.pres:.2f}",
+                    f"{self.alt:.1f}", f"{self.gas:.0f}" if self.gas else "",
+                    f"{self.iaq:.1f}" if self.iaq is not None else ""
+                ])
+        except OSError:
+            self.logging_enabled = False
+            self.status_msg = "LOG ERROR"
+
+    def record_history(self, now):
+        self.wx_hist = prune_history(self.wx_hist, now)
+        if not self.wx_hist or now - self.wx_hist[-1][0] >= WX_STEP_S:
+            self.wx_hist.append([now, round(self.pres, 2), round(self.temp, 2), round(self.hum, 1)])
+            save_json(WX_HIST_PATH, self.wx_hist)
+
+    def open_city_setup(self):
+        self.editing_city = True
+        names = [c[0] for c in CITIES]
+        self.city_idx = names.index(self.city) if self.city in names else 0
+        self.edit_city = self.city
+        self.edit_elev = self.elev
+        self.elev_buf = ""
+
+    def handle_city_key(self, code):
+        typing = bool(self.elev_buf)
+        digit = DIGIT_KEYS.get(code)
+        if code in (KEY_ENTER, KEY_KP_ENTER) or (code in (KEY_5, KEY_A) and not typing):
+            self.city, self.elev = self.edit_city, self.edit_elev
+            ok = save_json(WX_CFG_PATH, {"city": self.city, "elev": self.elev})
+            self.status_msg = "CITY SAVED" if ok else "SAVE ERROR"
+            self.editing_city = False
+        elif code in (KEY_ESC, KEY_Q) or (code == KEY_8 and not typing):
+            self.editing_city = False
+        elif code in (KEY_LEFT, KEY_DOWN, KEY_RIGHT, KEY_UP) or (code in (KEY_4, KEY_6) and not typing):
+            step = -1 if code in (KEY_LEFT, KEY_DOWN, KEY_4) else 1
+            self.city_idx = (self.city_idx + step) % len(CITIES)
+            self.edit_city, self.edit_elev = CITIES[self.city_idx]
+            self.elev_buf = ""
+        elif code in (KEY_MINUS, KEY_KPMINUS, KEY_EQUAL, KEY_KPPLUS):
+            step = -10 if code in (KEY_MINUS, KEY_KPMINUS) else 10
+            self.edit_city = "Custom"
+            self.edit_elev = max(0, min(4999, self.edit_elev + step))
+            self.elev_buf = ""
+        elif code == KEY_BACKSPACE:
+            self.elev_buf = self.elev_buf[:-1]
+            self.edit_city = "Custom"
+            self.edit_elev = min(4999, int(self.elev_buf or 0))
+        elif digit is not None:
+            if len(self.elev_buf) < 4:
+                self.elev_buf += digit
+                self.edit_city = "Custom"
+                self.edit_elev = min(4999, int(self.elev_buf))
+        else:
+            return False
+        return True
+
+    def draw_city_modal(self, d):
+        W = SIZE[0]
+        self.draw_card(d, 20, 26, W - 20, 146, outline=self.GREEN, fill=self.MODAL_BG)
+        d.text((32, 31), "CITY / ELEVATION", fill=self.CYAN, font=self.f_md)
+        d.text((32, 49), f"< {self.edit_city} >", fill=self.TEXT, font=self.f_lg)
+        d.text((32, 76), f"{self.edit_elev} m", fill=self.AMBER, font=self.f_xl)
+        d.text((32, 108), "[4/6] City   [-/+] 10m   Digits: height", fill=self.TEXT, font=self.f_sm)
+        d.text((32, 122), "[5/Enter] Save   [ESC] Cancel", fill=self.GREEN, font=self.f_sm)
+
+    def draw_forecast(self, d):
+        self.draw_card(d, 6, 25, 314, 146)
+        slp = sea_level_pressure(self.pres, self.elev)
+        now = time.time()
+        trend = pressure_trend(self.wx_hist, now, self.pres, self.temp)
+        cur = current_wx(slp, self.hum)
+        d.text((14, 29), f"{self.city} {self.elev}m", fill=self.CYAN, font=self.f_md)
+        d.text((204, 30), f"SLP {slp:.1f} hPa", fill=self.PURPLE, font=self.f_sm)
+
+        def column(cx, title, kind):
+            d.text((cx - 20, 45), title, fill=self.MUTED, font=self.f_sm)
+            if kind:
+                draw_weather_icon(d, kind, cx, 82)
+                d.text((cx - 20, 110), kind, fill=self.TEXT, font=self.f_md)
+            else:
+                d.text((cx - 6, 70), "?", fill=self.MUTED, font=self.f_xl)
+
+        column(62, "NOW", wx_name(cur, self.temp))
+        d.line([(132, 82), (184, 82)], fill=self.MUTED, width=2)
+        d.polygon([(184, 77), (194, 82), (184, 87)], fill=self.MUTED)
+        if trend is None:
+            column(258, "NEXT", None)
+            first = self.wx_hist[0][0] if self.wx_hist else now
+            left = max(1, -int(-(600 - (now - first)) // 60))
+            d.text((14, 130), f"COLLECTING DATA: about {left} min left", fill=self.AMBER, font=self.f_sm)
+            return
+        dp, dt, span = trend
+        column(258, "NEXT", wx_name(future_wx(cur, dp, dt), self.temp))
+        state = "ESTIMATING" if span < 3600 else "TREND"
+        d.text((14, 130), f"{state}  dP {dp:+.1f} hPa/3h  dT {dt:+.1f}°",
+               fill=self.AMBER if span < 3600 else self.GREEN, font=self.f_sm)
 
     def poll_sensor(self):
         now = time.time()
@@ -576,14 +800,9 @@ class EnvProNativeApp:
                     self.gas = None
                     self.iaq = None
 
+                self.record_history(now)
                 if self.logging_enabled:
-                    with open(self.log_path, "a", newline="") as f:
-                        csv.writer(f).writerow([
-                            datetime.now().isoformat(timespec="seconds"),
-                            f"{self.temp:.2f}", f"{self.hum:.2f}", f"{self.pres:.2f}",
-                            f"{self.alt:.1f}", f"{self.gas:.0f}" if self.gas else "",
-                            f"{self.iaq:.1f}" if self.iaq is not None else ""
-                        ])
+                    self.write_log_row()
         except Exception as e:
             self.err = f"Sensor read error:\n{e}"
             self.sensor = None
@@ -616,7 +835,15 @@ class EnvProNativeApp:
         W, H = SIZE
         d.rectangle([0, 150, W, H], fill=self.HEADER)
 
-        if self.editing_alarm:
+        if self.editing_city:
+            keys = [
+                ("4:Prev", (30, 41, 59), self.CYAN, self.CYAN),
+                ("5:OK!", (6, 78, 59), self.GREEN, self.TEXT),
+                ("6:Next", (30, 41, 59), self.CYAN, self.CYAN),
+                ("-/+10m", (30, 41, 59), self.BORDER, self.TEXT),
+                ("ESC", (55, 20, 26), self.RED, (254, 202, 202)),
+            ]
+        elif self.editing_alarm:
             keys = [
                 ("4:-5%", (30, 41, 59), self.CYAN, self.CYAN),
                 ("5:OK!", (6, 78, 59), self.GREEN, self.TEXT),
@@ -625,11 +852,13 @@ class EnvProNativeApp:
                 ("ESC", (55, 20, 26), self.RED, (254, 202, 202)),
             ]
         else:
-            view_lbl = ["4:Dash", "4:Temp", "4:Air", "4:Alt"][self.view_mode]
+            view_lbl = ["4:Dash", "4:Temp", "4:Air", "4:Alt", "4:Fcst"][self.view_mode]
             alm_lbl = f"5:Alm{self.alarm_threshold}" if self.alarm_enabled else "5:Off"
             log_lbl = "6:Rec" if self.logging_enabled else "6:Log"
             cal_lbl = "7:5V!" if self.err else "7:Cal"
             esc_lbl = "ESC"
+            if self.view_mode == VIEW_FCST:
+                alm_lbl = "5:City"
 
             keys = [
                 (view_lbl, (14, 48, 72), self.CYAN, self.CYAN),
@@ -682,7 +911,7 @@ class EnvProNativeApp:
         d.rectangle([0, 0, W, 21], fill=self.HEADER)
         d.text((8, 4), "ENV PRO", fill=self.CYAN, font=self.f_md)
 
-        for i in range(4):
+        for i in range(5):
             cx = 72 + i * 10
             col = self.CYAN if i == self.view_mode else (51, 65, 85)
             d.ellipse([cx, 7, cx + 5, 12], fill=col)
@@ -701,6 +930,11 @@ class EnvProNativeApp:
         d.text((alt_x, 5), alt_tag, fill=self.PURPLE, font=self.f_sm)
 
         self.draw_softkeys(d)
+
+        if self.editing_city:
+            self.draw_city_modal(d)
+            self.fb.blit(img)
+            return
 
         if self.editing_alarm:
             self.draw_alarm_modal(d)
@@ -804,6 +1038,9 @@ class EnvProNativeApp:
                 d.line([(14, gy), (306, gy)], fill=self.GRID, width=1)
             self.draw_line_chart(d, 14, 51, 306, 135, self.alt_hist, self.PURPLE)
 
+        elif self.view_mode == VIEW_FCST:
+            self.draw_forecast(d)
+
         self.fb.blit(img)
 
     def handle_alarm_edit_key(self, code):
@@ -867,6 +1104,11 @@ class EnvProNativeApp:
                     for off in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
                         _sec, _usec, ev_type, code, val = INPUT_EVENT.unpack_from(data, off)
                         if ev_type == EV_KEY and val == 1:
+                            if self.editing_city:
+                                if self.handle_city_key(code):
+                                    need_redraw = True
+                                continue
+
                             if self.editing_alarm:
                                 if self.handle_alarm_edit_key(code):
                                     need_redraw = True
@@ -882,7 +1124,10 @@ class EnvProNativeApp:
                                 self.step_view(-1)
                                 need_redraw = True
                             elif code in (KEY_5, KEY_A):
-                                self.open_alarm_setup()
+                                if self.view_mode == VIEW_FCST:
+                                    self.open_city_setup()
+                                else:
+                                    self.open_alarm_setup()
                                 need_redraw = True
                             elif code in (KEY_6, KEY_L):
                                 self.toggle_log()
@@ -927,6 +1172,6 @@ if __name__ == "__main__":
         app.run()
     except Exception as exc:
         with open("/tmp/cp0-env-pro-crash.log", "w") as f:
-            f.write(f"{datetime.now().isoformat()}: {exc}\n")
+            f.write(f"{datetime.now().isoformat()}: {exc}\n{traceback.format_exc()}")
     finally:
         restore_launcher_on_exit()

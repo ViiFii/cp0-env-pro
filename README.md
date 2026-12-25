@@ -1,4 +1,4 @@
-# ENV Pro for M5Stack CardputerZero (v2.5.0)
+# ENV Pro for M5Stack CardputerZero (v2.6.0)
 
 Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and VOC air quality dashboard built for **M5Stack CardputerZero** and the **M5Stack Unit ENV-Pro** (Bosch BME688 sensor).
 
@@ -11,11 +11,19 @@ Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and V
 - **Configurable VOC Audio Alarm (`ALM = 40%` default)**:
   - Press `[5]` (`5:Alm40`) to adjust the Indoor Air Quality alert threshold (`5%`–`95%`) using `[4]` (`-5%`) and `[6]` (`+5%`), then press `[5]` (`5:OK!`) again to confirm and activate.
   - Plays audible alerts directly through the internal **ES8389-Audio** speaker (`plughw:1,0` / `sndio`).
-- **Four Interactive Views (`[4]` key)**:
+- **Five Interactive Views (`[4]` key)**:
   1. `4:Dash` — 4-card overview: **TEMP**, **HUMIDITY** (with dew point), **AIR QUALITY** (IAQ % & gas resistance in kΩ), and **PRESSURE / ALT**.
   2. `4:Temp` — Full-screen temperature trend graph with automatic `Min / Max` scaling.
   3. `4:Air` — Full-screen 0–100% IAQ history graph with red threshold marker line.
   4. `4:Alt` — Full-screen barometric altitude trend graph.
+
+## Offline use and forecast (`4:Fcst`)
+
+- The BME688 driver is bundled (`vendor/bme680`, MIT). Nothing is downloaded at runtime.
+- History: `~/.env_pro_wx_hist.json` (every 5 min, 6 h). City: `~/.env_pro_wx_cfg.json`.
+- Forecast needs 10 min of data; `ESTIMATING` until 1 h. It is a pressure-trend heuristic.
+- `5`/`A` opens city setup: `4`/`6` or arrows pick a city, `-`/`+` change height by 10 m, digits type it, `Enter` saves.
+  While typing, `4`-`8` are digits. To start with 4-8, type a leading `0` (`0500`).
 
 ## Hardware Controls
 
@@ -31,7 +39,7 @@ Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and V
 
 ```bash
 python3 build_deb.py
-sudo dpkg -i cp0-env-pro_2.5.0_arm64.deb
+sudo dpkg -i cp0-env-pro_2.6.0_arm64.deb
 ```
 
 ## License
