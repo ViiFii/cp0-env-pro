@@ -1,3 +1,4 @@
+<img width="320" height="170" alt="screen_20261226_072359" src="https://github.com/user-attachments/assets/82288102-7e3d-44b5-be42-70e41a3dac71" />
 # ENV Pro for M5Stack CardputerZero (v2.9.0)
 
 Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and VOC air quality dashboard built for **M5Stack CardputerZero** and the **M5Stack Unit ENV-Pro** (Bosch BME688 sensor).
@@ -34,6 +35,14 @@ Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and V
 - Formats follow rtl_433 descriptions. Hama EWS-800 and FanJu are unconfirmed; to record an OOK signal:
   `cp0-env-pro --capture 180`.
 - Logs: `/tmp/cp0-env-pro-{crash,fault,radio}.log`.
+<img width="320" height="170" alt="screen_20261226_072506" src="https://github.com/user-attachments/assets/edb03ffb-fd98-47b9-9e2c-80b851899f67" />
+<img width="320" height="170" alt="screen_20261226_072501" src="https://github.com/user-attachments/assets/d47d5b7d-c9e7-4a4b-8979-493ac1da2470" />
+<img width="320" height="170" alt="screen_20261226_072456" src="https://github.com/user-attachments/assets/5efbb1b7-89b4-43b6-aebe-829ecc7eef63" />
+<img width="320" height="170" alt="screen_20261226_072449" src="https://github.com/user-attachments/assets/90c3b9e5-07a4-4860-b0ea-fd9b2a5c91e9" />
+<img width="320" height="170" alt="screen_20261226_072443" src="https://github.com/user-attachments/assets/4c39f57d-686d-44fc-b4e1-52cfad8b1b9f" />
+<img width="320" height="170" alt="screen_20261226_072423" src="https://github.com/user-attachments/assets/e5bfd486-2020-48ed-9f09-680c347a6f07" />
+<img width="320" height="170" alt="screen_20261226_072410" src="https://github.com/user-attachments/assets/e851ed8a-a651-4c5d-a201-28176fc7cf3a" />
+<img width="320" height="170" alt="screen_20261226_072359" src="https://github.com/user-attachments/assets/c93af44f-2245-4258-98bd-8e8780e3eff2" />
 
 ## Hardware Controls
 
