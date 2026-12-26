@@ -2,7 +2,7 @@
 import io, os, tarfile, time
 
 PKG_NAME = "cp0-env-pro"
-VERSION = "2.6.0"
+VERSION = "2.9.0"
 ARCH = "arm64"
 OUT_DEB = f"{PKG_NAME}_{VERSION}_{ARCH}.deb"
 
@@ -12,7 +12,7 @@ Section: utils
 Priority: optional
 Architecture: {ARCH}
 Maintainer: CardputerZero Community <dev@cardputer.cc>
-Depends: python3, python3-pil, python3-smbus | python3-smbus2, i2c-tools, alsa-utils, fonts-dejavu-core
+Depends: python3, python3-pil, python3-smbus | python3-smbus2, i2c-tools, alsa-utils, fonts-dejavu-core\nRecommends: python3-spidev, python3-libgpiod
 Description: ENV-Pro (BME688) Native Framebuffer GUI Air Quality, Altitude & Weather Monitor
  Full graphical 320x170 dashboard rendered directly to /dev/fb_lcd via Pillow,
  featuring live Altitude readout (ALT XXXm), configurable IAQ alarm threshold (default 40%),
@@ -61,6 +61,8 @@ with tarfile.open(fileobj=d_buf, mode="w:gz") as tar:
     add_tar_file(tar, "./usr/bin/cp0-env-pro", app_bytes, 0o755)
     for d in ["./usr/lib", "./usr/lib/cp0-env-pro", "./usr/lib/cp0-env-pro/bme680"]:
         add_tar_dir(tar, d, 0o755)
+    with open("src/lib/ext_sensor.py", "rb") as f:
+        add_tar_file(tar, "./usr/lib/cp0-env-pro/ext_sensor.py", f.read(), 0o644)
     for n in ["__init__.py", "constants.py", "LICENSE"]:
         with open(f"vendor/bme680/{n}", "rb") as f:
             add_tar_file(tar, f"./usr/lib/cp0-env-pro/bme680/{n}", f.read(), 0o644)

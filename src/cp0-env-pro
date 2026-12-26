@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ENV-Pro Monitor v2.6.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
+ENV-Pro Monitor v2.9.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack CardputerZero
 - Top header bar displays live Barometric Altitude ("ALT XXXm") right before "CAL XXXk"
 - 5 views: Dash -> Temp -> Air -> Alt -> Fcst (offline pressure-trend forecast)
 - Default Alarm threshold on startup: ALM = 40%, configurable via key [5] (5:Alm)
@@ -9,6 +9,8 @@ ENV-Pro Monitor v2.6.0 — Native Framebuffer (/dev/fb_lcd) GUI for M5Stack Card
 """
 
 import atexit
+import faulthandler
+import threading
 from collections import deque
 import csv
 from datetime import datetime
@@ -31,6 +33,8 @@ from PIL import Image, ImageDraw, ImageFont
 _HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.append("/usr/lib/cp0-env-pro")
 sys.path.append(os.path.join(_HERE, "..", "vendor"))
+sys.path.append(os.path.join(_HERE, "lib"))
+import ext_sensor
 
 try:
     import bme680
@@ -209,7 +213,8 @@ WX_HIST_PATH = os.path.join(DATA_DIR, ".env_pro_wx_hist.json")
 WX_CFG_PATH = os.path.join(DATA_DIR, ".env_pro_wx_cfg.json")
 WX_STEP_S = 300
 WX_KEEP_S = 6 * 3600
-VIEW_FCST = 4
+VIEW_FCST, VIEW_GRAPH = 4, 5
+VIEW_ORDER = [VIEW_FCST, VIEW_GRAPH, 0, 1, 2, 3]  # then Dash, Temp, Air, Alt
 WX_NAMES = ["SUN", "PARTLY", "CLOUDY", "RAIN"]
 CITIES = [
     ("Vilnius", 120), ("Kaunas", 50), ("Klaipeda", 10), ("Siauliai", 130),
@@ -245,8 +250,8 @@ def prune_history(hist, now):
     """Keep valid [ts, hPa, temp, hum] rows from the last 6 h (drops 'future' rows)."""
     out = []
     for r in hist if isinstance(hist, list) else []:
-        if (isinstance(r, list) and len(r) == 4
-                and all(isinstance(v, (int, float)) for v in r)
+        if (isinstance(r, list) and len(r) in (4, 5, 6)
+                and all(isinstance(v, (int, float)) for v in r[:4])
                 and 0 <= now - r[0] <= WX_KEEP_S):
             out.append(r)
     return sorted(out)
@@ -529,6 +534,15 @@ class EnvProNativeApp:
         except (KeyError, TypeError, ValueError):
             self.city, self.elev = CITIES[0]
         self.editing_city = False
+        self.view_mode = VIEW_FCST
+        self.editing_sensor = False
+        cfg = cfg if isinstance(cfg, dict) else {}
+        saved = ext_sensor.ALIASES.get(cfg.get("sensor"), cfg.get("sensor"))
+        self.sensor_name = saved if saved in ext_sensor.SENSORS else "Off"
+        self.ext = ext_sensor.ExtSensor()
+        ch = cfg.get("channel", 0)
+        self.channel = ch if isinstance(ch, int) and 0 <= ch <= ext_sensor.SENSORS[self.sensor_name][1] else 0
+        self.ext.select(self.sensor_name, self.channel)
         self.status_msg = "SCANNING"
         self.active_port_tag = ""
 
@@ -612,9 +626,15 @@ class EnvProNativeApp:
         d.text((64, 76), msg, fill=self.AMBER, font=self.f_md)
         self.fb.blit(img)
 
+    def views(self):
+        """The graph screen exists only with a Cap CC1101 and a selected sensor."""
+        show = self.sensor_name != "Off" and self.ext.probe()
+        return [v for v in VIEW_ORDER if show or v != VIEW_GRAPH]
+
     def step_view(self, delta=1):
-        self.view_mode = (self.view_mode + delta) % 5
-        self.status_msg = ["DASH", "TEMP", "AIR", "ALT", "FCST"][self.view_mode]
+        views = self.views()
+        self.view_mode = views[(views.index(self.view_mode) + delta) % len(views)]
+        self.status_msg = ["DASH", "TEMP", "AIR", "ALT", "FCST", "GRAPH"][self.view_mode]
 
     def open_alarm_setup(self):
         self.editing_alarm = True
@@ -680,8 +700,105 @@ class EnvProNativeApp:
     def record_history(self, now):
         self.wx_hist = prune_history(self.wx_hist, now)
         if not self.wx_hist or now - self.wx_hist[-1][0] >= WX_STEP_S:
-            self.wx_hist.append([now, round(self.pres, 2), round(self.temp, 2), round(self.hum, 1)])
+            self.wx_hist.append([now, round(self.pres, 2), round(self.temp, 2), round(self.hum, 1), None, None])
+            changed = True
+        else:
+            changed = False
+        ext, last = self.ext.fresh(300), self.wx_hist[-1]
+        last.extend([None] * (6 - len(last)))  # rows saved by older versions
+        if ext and last[4] is None:
+            last[4], last[5], changed = ext[0], ext[1], True
+        if changed:
             save_json(WX_HIST_PATH, self.wx_hist)
+
+    def save_cfg(self):
+        return save_json(WX_CFG_PATH, {"city": self.city, "elev": self.elev, "sensor": self.sensor_name,
+                                        "channel": self.channel})
+
+    def open_sensor_setup(self):
+        if not self.ext.probe():
+            self.status_msg = "NO CC1101"
+            return
+        self.editing_sensor = True
+        self.edit_sensor, self.edit_channel = self.sensor_name, self.channel
+
+    def handle_sensor_key(self, code):
+        names = list(ext_sensor.SENSORS)
+        count = ext_sensor.SENSORS[self.edit_sensor][1]
+        if code in (KEY_ENTER, KEY_KP_ENTER, KEY_5, KEY_A):
+            if (self.sensor_name, self.channel) != (self.edit_sensor, self.edit_channel):
+                self.wx_hist = [r[:4] for r in self.wx_hist]
+                save_json(WX_HIST_PATH, self.wx_hist)
+            self.sensor_name, self.channel = self.edit_sensor, self.edit_channel
+            self.ext.select(self.sensor_name, self.channel)
+            self.status_msg = "SAVED" if self.save_cfg() else "SAVE ERROR"
+            self.editing_sensor = False
+        elif code in (KEY_ESC, KEY_Q, KEY_8):
+            self.editing_sensor = False
+        elif code in (KEY_4, KEY_6, KEY_LEFT, KEY_RIGHT):
+            step = -1 if code in (KEY_4, KEY_LEFT) else 1
+            self.edit_sensor = names[(names.index(self.edit_sensor) + step) % len(names)]
+            self.edit_channel = 0
+        elif code in (KEY_7, KEY_UP, KEY_DOWN, KEY_MINUS, KEY_KPMINUS, KEY_EQUAL, KEY_KPPLUS):
+            step = -1 if code in (KEY_DOWN, KEY_MINUS, KEY_KPMINUS) else 1
+            self.edit_channel = (self.edit_channel + step) % (count + 1)
+        else:
+            return False
+        return True
+
+    def draw_sensor_modal(self, d):
+        self.draw_card(d, 20, 26, SIZE[0] - 20, 146, outline=self.GREEN, fill=self.MODAL_BG)
+        d.text((32, 31), "EXTERNAL SENSOR", fill=self.CYAN, font=self.f_md)
+        name = "Off (disabled)" if self.edit_sensor == "Off" else self.edit_sensor
+        d.text((32, 52), f"< {name} >", fill=self.TEXT, font=self.f_md)
+        if self.edit_sensor != "Off":
+            ch = self.edit_channel or "Auto"
+            d.text((32, 76), f"Channel: {ch}", fill=self.AMBER, font=self.f_lg)
+        d.text((32, 108), "[4/6] Model   [7] Channel", fill=self.TEXT, font=self.f_sm)
+        d.text((32, 122), "[5/Enter] Save   [ESC] Cancel", fill=self.GREEN, font=self.f_sm)
+
+    def draw_history(self, d):
+        now = time.time()
+        rows = [r for r in prune_history(self.wx_hist, now) if len(r) == 6]
+        temp = [[r[0], r[4]] for r in rows if isinstance(r[4], (int, float))]
+        hum = [[r[0], r[5]] for r in rows if isinstance(r[5], (int, float))]
+        self.draw_panel(d, 25, 86, "OUT TEMP C", [(temp, self.RED)], 2.0, now)
+        self.draw_panel(d, 89, 150, "OUT HUM %", [(hum, self.CYAN)], 10.0, now)
+
+    def draw_panel(self, d, y0, y1, title, series, min_span, now):
+        """Full-width 6 h chart; a gap over 11 min breaks the line."""
+        self.draw_card(d, 4, y0, 316, y1)
+        left, right, top, bottom = 46, 310, y0 + 15, y1 - 11
+        d.text((10, y0 + 2), title, fill=self.CYAN, font=self.f_sm)
+        x = 120
+        for points, color in series:
+            if points:
+                d.text((x, y0 + 2), f"{points[-1][1]:.1f}", fill=color, font=self.f_sm)
+                x += 56
+        values = [p[1] for points, _ in series for p in points]
+        for h in range(7):
+            gx = left + (right - left) * h / 6
+            d.line([(gx, top), (gx, bottom)], fill=self.BORDER)
+            d.text((min(gx - 6, right - 14), bottom), f"-{6 - h}h" if h < 6 else "0", fill=self.MUTED, font=self.f_sm)
+        if not values:
+            d.text((110, top + 6), "no data yet", fill=self.MUTED, font=self.f_sm)
+            return
+        lo, hi = min(values), max(values)
+        if hi - lo < min_span:
+            mid = (hi + lo) / 2
+            lo, hi = mid - min_span / 2, mid + min_span / 2
+        d.text((8, top - 3), f"{hi:.0f}" if hi > 100 else f"{hi:.1f}", fill=self.MUTED, font=self.f_sm)
+        d.text((8, bottom - 9), f"{lo:.0f}" if lo > 100 else f"{lo:.1f}", fill=self.MUTED, font=self.f_sm)
+        for points, color in series:
+            prev = None
+            for ts, v in points:
+                px = left + (right - left) * max(0.0, 1 - (now - ts) / WX_KEEP_S)
+                py = bottom - (bottom - top) * (v - lo) / (hi - lo)
+                if prev and ts - prev[0] <= 660:
+                    d.line([(prev[1], prev[2]), (px, py)], fill=color, width=2)
+                else:
+                    d.ellipse([px - 1, py - 1, px + 1, py + 1], fill=color)
+                prev = (ts, px, py)
 
     def open_city_setup(self):
         self.editing_city = True
@@ -696,7 +813,7 @@ class EnvProNativeApp:
         digit = DIGIT_KEYS.get(code)
         if code in (KEY_ENTER, KEY_KP_ENTER) or (code in (KEY_5, KEY_A) and not typing):
             self.city, self.elev = self.edit_city, self.edit_elev
-            ok = save_json(WX_CFG_PATH, {"city": self.city, "elev": self.elev})
+            ok = self.save_cfg()
             self.status_msg = "CITY SAVED" if ok else "SAVE ERROR"
             self.editing_city = False
         elif code in (KEY_ESC, KEY_Q) or (code == KEY_8 and not typing):
@@ -734,6 +851,8 @@ class EnvProNativeApp:
         d.text((32, 122), "[5/Enter] Save   [ESC] Cancel", fill=self.GREEN, font=self.f_sm)
 
     def draw_forecast(self, d):
+        if self.ext.present is None:
+            self.ext.probe()
         self.draw_card(d, 6, 25, 314, 146)
         slp = sea_level_pressure(self.pres, self.elev)
         now = time.time()
@@ -750,9 +869,20 @@ class EnvProNativeApp:
             else:
                 d.text((cx - 6, 70), "?", fill=self.MUTED, font=self.f_xl)
 
-        column(62, "NOW", wx_name(cur, self.temp))
-        d.line([(132, 82), (184, 82)], fill=self.MUTED, width=2)
-        d.polygon([(184, 77), (194, 82), (184, 87)], fill=self.MUTED)
+        ext = self.ext.fresh() if self.ext.present else None
+        out_temp = ext[0] if ext else self.temp
+        column(62, "NOW", wx_name(cur, out_temp))
+        d.line([(134, 66), (178, 66)], fill=self.MUTED, width=2)
+        d.polygon([(178, 61), (188, 66), (178, 71)], fill=self.MUTED)
+        if self.ext.present and self.sensor_name != "Off":
+            if self.ext.error:
+                d.text((128, 100), "RADIO ERR", fill=self.RED, font=self.f_sm)
+            def center(y, text, font):
+                d.text((160 - d.textlength(text, font=font) / 2, y), text, fill=self.RED, font=font)
+            center(74, f"{ext[0]:+.1f}°C" if ext else "--.-°C", self.f_lg)
+            center(96, f"{ext[1]}%" if ext and ext[1] is not None else "--%", self.f_md)
+            age = f"{int((time.monotonic() - ext[2]) // 60)}m ago" if ext else "waiting"
+            center(113, f"CH{ext[3]} {age}" if ext else age, self.f_sm)
         if trend is None:
             column(258, "NEXT", None)
             first = self.wx_hist[0][0] if self.wx_hist else now
@@ -760,7 +890,7 @@ class EnvProNativeApp:
             d.text((14, 130), f"COLLECTING DATA: about {left} min left", fill=self.AMBER, font=self.f_sm)
             return
         dp, dt, span = trend
-        column(258, "NEXT", wx_name(future_wx(cur, dp, dt), self.temp))
+        column(258, "NEXT", wx_name(future_wx(cur, dp, dt), out_temp))
         state = "ESTIMATING" if span < 3600 else "TREND"
         d.text((14, 130), f"{state}  dP {dp:+.1f} hPa/3h  dT {dt:+.1f}°",
                fill=self.AMBER if span < 3600 else self.GREEN, font=self.f_sm)
@@ -835,7 +965,15 @@ class EnvProNativeApp:
         W, H = SIZE
         d.rectangle([0, 150, W, H], fill=self.HEADER)
 
-        if self.editing_city:
+        if self.editing_sensor:
+            keys = [
+                ("4:Prev", (30, 41, 59), self.CYAN, self.CYAN),
+                ("5:OK!", (6, 78, 59), self.GREEN, self.TEXT),
+                ("6:Next", (30, 41, 59), self.CYAN, self.CYAN),
+                ("7:Ch", (30, 41, 59), self.BORDER, self.TEXT),
+                ("ESC", (55, 20, 26), self.RED, (254, 202, 202)),
+            ]
+        elif self.editing_city:
             keys = [
                 ("4:Prev", (30, 41, 59), self.CYAN, self.CYAN),
                 ("5:OK!", (6, 78, 59), self.GREEN, self.TEXT),
@@ -852,13 +990,14 @@ class EnvProNativeApp:
                 ("ESC", (55, 20, 26), self.RED, (254, 202, 202)),
             ]
         else:
-            view_lbl = ["4:Dash", "4:Temp", "4:Air", "4:Alt", "4:Fcst"][self.view_mode]
+            view_lbl = ["4:Dash", "4:Temp", "4:Air", "4:Alt", "4:Fcst", "4:Graph"][self.view_mode]
             alm_lbl = f"5:Alm{self.alarm_threshold}" if self.alarm_enabled else "5:Off"
             log_lbl = "6:Rec" if self.logging_enabled else "6:Log"
             cal_lbl = "7:5V!" if self.err else "7:Cal"
             esc_lbl = "ESC"
             if self.view_mode == VIEW_FCST:
                 alm_lbl = "5:City"
+                esc_lbl = "8:Snsr" if self.ext.present else ""
 
             keys = [
                 (view_lbl, (14, 48, 72), self.CYAN, self.CYAN),
@@ -877,6 +1016,8 @@ class EnvProNativeApp:
         x = 28
         w_pill = 54
         for label, bg_c, bd_c, tx_c in keys:
+            if not label:
+                continue
             d.rounded_rectangle([x, 152, x + w_pill, 168], radius=3, fill=bg_c, outline=bd_c)
             bbox = d.textbbox((0, 0), label, font=self.f_sm)
             tw = bbox[2] - bbox[0]
@@ -911,9 +1052,10 @@ class EnvProNativeApp:
         d.rectangle([0, 0, W, 21], fill=self.HEADER)
         d.text((8, 4), "ENV PRO", fill=self.CYAN, font=self.f_md)
 
-        for i in range(5):
+        views = self.views()
+        for i in range(len(views)):
             cx = 72 + i * 10
-            col = self.CYAN if i == self.view_mode else (51, 65, 85)
+            col = self.CYAN if i == views.index(self.view_mode) else (51, 65, 85)
             d.ellipse([cx, 7, cx + 5, 12], fill=col)
 
         cal_tag = f"CAL {int(self.gas_baseline / 1000)}k"
@@ -930,6 +1072,11 @@ class EnvProNativeApp:
         d.text((alt_x, 5), alt_tag, fill=self.PURPLE, font=self.f_sm)
 
         self.draw_softkeys(d)
+
+        if self.editing_sensor:
+            self.draw_sensor_modal(d)
+            self.fb.blit(img)
+            return
 
         if self.editing_city:
             self.draw_city_modal(d)
@@ -1041,6 +1188,9 @@ class EnvProNativeApp:
         elif self.view_mode == VIEW_FCST:
             self.draw_forecast(d)
 
+        elif self.view_mode == VIEW_GRAPH:
+            self.draw_history(d)
+
         self.fb.blit(img)
 
     def handle_alarm_edit_key(self, code):
@@ -1104,6 +1254,11 @@ class EnvProNativeApp:
                     for off in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
                         _sec, _usec, ev_type, code, val = INPUT_EVENT.unpack_from(data, off)
                         if ev_type == EV_KEY and val == 1:
+                            if self.editing_sensor:
+                                if self.handle_sensor_key(code):
+                                    need_redraw = True
+                                continue
+
                             if self.editing_city:
                                 if self.handle_city_key(code):
                                     need_redraw = True
@@ -1114,7 +1269,10 @@ class EnvProNativeApp:
                                     need_redraw = True
                                 continue
 
-                            if code in (KEY_ESC, KEY_8, KEY_Q):
+                            if code == KEY_8 and self.view_mode == VIEW_FCST:
+                                self.open_sensor_setup()
+                                need_redraw = True
+                            elif code in (KEY_ESC, KEY_8, KEY_Q):
                                 running = False
                                 break
                             elif code in (KEY_4, KEY_G, KEY_TAB, KEY_RIGHT):
@@ -1141,6 +1299,7 @@ class EnvProNativeApp:
                 if running and need_redraw:
                     self.render()
         finally:
+            self.ext.close()
             time.sleep(0.08)
             for fd in fds:
                 try:
@@ -1164,6 +1323,11 @@ def _sig_exit(_signum, _frame):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--capture":
+        secs = int(sys.argv[2]) if len(sys.argv) > 2 else 120
+        sys.exit(ext_sensor.capture(secs, os.path.join(DATA_DIR, "ews800_capture.txt")))
+    crash = open("/tmp/cp0-env-pro-fault.log", "a")
+    faulthandler.enable(crash)
     atexit.register(restore_launcher_on_exit)
     signal.signal(signal.SIGTERM, _sig_exit)
     signal.signal(signal.SIGHUP, _sig_exit)

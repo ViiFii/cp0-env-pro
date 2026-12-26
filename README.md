@@ -1,4 +1,4 @@
-# ENV Pro for M5Stack CardputerZero (v2.6.0)
+# ENV Pro for M5Stack CardputerZero (v2.9.0)
 
 Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and VOC air quality dashboard built for **M5Stack CardputerZero** and the **M5Stack Unit ENV-Pro** (Bosch BME688 sensor).
 
@@ -25,6 +25,16 @@ Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and V
 - `5`/`A` opens city setup: `4`/`6` or arrows pick a city, `-`/`+` change height by 10 m, digits type it, `Enter` saves.
   While typing, `4`-`8` are digits. To start with 4-8, type a leading `0` (`0500`).
 
+## Screens and external sensors (M5Stack Cap CC1101)
+
+- Order: Fcst (main), Graphs (6 h external temperature and humidity; hidden without Cap or with sensor Off), Dash, Temp, Air, Alt.
+- Needs `python3-spidev`, `python3-libgpiod`, SPI0. Without the Cap nothing external is shown.
+- On Fcst `8` opens sensor setup: `4`/`6` model (first: Off), `7` channel, `5`/`Enter` save. Saved as default.
+- 433.92 MHz OOK; Ecowitt WN31/WH31 uses FSK: choose the 868.35 or 433.92 MHz entry.
+- Formats follow rtl_433 descriptions. Hama EWS-800 and FanJu are unconfirmed; to record an OOK signal:
+  `cp0-env-pro --capture 180`.
+- Logs: `/tmp/cp0-env-pro-{crash,fault,radio}.log`.
+
 ## Hardware Controls
 
 | Physical Key | Soft-Key Label | Action |
@@ -39,7 +49,7 @@ Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and V
 
 ```bash
 python3 build_deb.py
-sudo dpkg -i cp0-env-pro_2.6.0_arm64.deb
+sudo dpkg -i cp0-env-pro_2.9.0_arm64.deb
 ```
 
 ## License
