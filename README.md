@@ -1,4 +1,4 @@
-<img width="320" height="170" alt="screen_20261226_072359" src="https://github.com/user-attachments/assets/82288102-7e3d-44b5-be42-70e41a3dac71" />
+
 # ENV Pro for M5Stack CardputerZero (v2.9.0)
 
 Native framebuffer (`320x170`) graphical environmental monitor, altimeter, and VOC air quality dashboard built for **M5Stack CardputerZero** and the **M5Stack Unit ENV-Pro** (Bosch BME688 sensor).
